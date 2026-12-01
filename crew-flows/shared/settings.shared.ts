@@ -6,6 +6,7 @@ export const sources = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    qualityPath: z.string().default(""),
     // Empty means this host's Paseo projects.
     repoRoots: z.array(z.string().min(1)).default([]),
     // Where the crewFlows manager writes each run's state folder.
