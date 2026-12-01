@@ -19,7 +19,7 @@ export function CrewFlowsScreen(props: PluginSurfaceProps) {
   const Active = (TABS.find((tab) => tab.id === tabId) ?? TABS[0]).Component;
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 4, paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 10,
+      <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: layout.compact ? 16 : 24, paddingVertical: 10,
         borderBottomWidth: 1, borderColor: theme.colors.border }}>
         {TABS.map((tab) => {
           const active = tab.id === tabId;
