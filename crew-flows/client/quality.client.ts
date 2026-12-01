@@ -17,3 +17,8 @@ export function snapshotAge(generatedAt: string, now: number) {
 export function ratioLabel(ratio: { numerator: number; denominator: number } | null) {
   return ratio ? `${ratio.numerator} / ${ratio.denominator}${ratio.denominator ? "" : " (no observations)"}` : "Not measured";
 }
+
+export function decisionEvidence(decision: NonNullable<QualitySnapshot["decisions"]["data"]>["items"][number], roleBriefSha256AtExport: string | undefined) {
+  const identity = !roleBriefSha256AtExport ? "role identity unavailable" : roleBriefSha256AtExport === decision.candidateSha256 ? "matches the role at export" : "differs from the role at export";
+  return `${decision.time.slice(0, 10)} · ${decision.role}: ${decision.decision} · target replays: ${ratioLabel(decision.baselineCaught)} baseline; ${ratioLabel(decision.candidateCaught)} candidate. Candidate ${identity}.`;
+}

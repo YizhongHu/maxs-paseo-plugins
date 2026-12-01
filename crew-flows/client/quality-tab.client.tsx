@@ -5,6 +5,7 @@ import { readQualitySnapshot, type QualitySnapshot } from "../shared/quality.sha
 import { ActionButton } from "./agent-actions.client";
 import { qualitySummary, ratioLabel, snapshotAge } from "./quality.client";
 import { Card, Notice, SectionTitle } from "./ui.client";
+import { QualityEvidence } from "./quality-evidence.client";
 
 function QualitySource({ theme, evidence }: Pick<PluginSurfaceProps, "theme"> & { evidence: QualitySnapshot["replay"] | QualitySnapshot["scorecard"] | QualitySnapshot["trial"] | QualitySnapshot["decisions"] }) {
   return <View style={{ gap: 4 }}>
@@ -24,6 +25,7 @@ export function QualityTab({ theme, layout }: PluginSurfaceProps) {
   const snapshot = query.data?.snapshot;
   const summary = snapshot ? qualitySummary(snapshot) : null;
   const text = { color: theme.colors.foreground, fontSize: 15 };
+  const metricStyle = { flexGrow: 1, flexBasis: layout.compact ? undefined : 0, minWidth: layout.compact ? 0 : 220 };
   return <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: layout.compact ? 16 : 24, gap: 14 }}>
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <SectionTitle theme={theme}>Process quality</SectionTitle>
@@ -40,24 +42,27 @@ export function QualityTab({ theme, layout }: PluginSurfaceProps) {
         <Text style={text}>Reviewed priority, not a statistical stage ranking.</Text>
         <QualitySource theme={theme} evidence={snapshot.scorecard} />
       </Card>
-      <Card theme={theme}>
+      <View style={{ flexDirection: layout.compact ? "column" : "row", flexWrap: "wrap", gap: 14 }}>
+      <Card theme={theme} style={metricStyle}>
         <SectionTitle theme={theme}>Human review</SectionTitle>
         <Text style={text}>{ratioLabel(snapshot.scorecard.data?.humanComments ?? null)} comments / delivered PRs</Text>
         {snapshot.scorecard.data ? <Text style={text}>{snapshot.scorecard.data.unreviewedOpenZeroComment} zero-comment PRs still open and unreviewed. Provisional result.</Text> : null}
         <QualitySource theme={theme} evidence={snapshot.scorecard} />
       </Card>
-      <Card theme={theme}>
+      <Card theme={theme} style={metricStyle}>
         <SectionTitle theme={theme}>Prompt replay at export</SectionTitle>
         <Text style={text}>{summary.replay}</Text><Text style={text}>{summary.coverage}</Text>
         <QualitySource theme={theme} evidence={snapshot.replay} />
       </Card>
-      <Card theme={theme}>
+      <Card theme={theme} style={metricStyle}>
         <SectionTitle theme={theme}>Requirement check trial</SectionTitle>
         <Text style={text}>{summary.trial}</Text>
-        {snapshot.trial.data ? <Text style={text}>Review date: {snapshot.trial.data.reviewDate}. Usefulness: {ratioLabel(snapshot.trial.data.usefulRate)}.</Text> : null}
+        {snapshot.trial.data ? <Text style={text}>Review date: {snapshot.trial.data.reviewDate ?? "not recorded"}. Usefulness: {ratioLabel(snapshot.trial.data.usefulRate)}.</Text> : null}
         <QualitySource theme={theme} evidence={snapshot.trial} />
       </Card>
+      </View>
       <Notice theme={theme} tone="neutral">Improvement in live work is not established. Replay decisions are historical evidence, not a live before/after result.</Notice>
+      <QualityEvidence theme={theme} snapshot={snapshot} />
     </> : null}
   </ScrollView>;
 }

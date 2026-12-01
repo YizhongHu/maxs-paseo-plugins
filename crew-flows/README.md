@@ -6,6 +6,18 @@ Requires **Paseo 0.10.3 or newer**.
 
 Open it from **Crew & Flows** in the sidebar, or **Open Crew & Flows** in the Command Center.
 
+## Quality
+
+The opening view shows the reviewed weak spot, human comments, prompt replay coverage and the
+requirement trial. Expand **Evidence and coverage** for role hashes, recorded decisions and sources.
+All operational views are read-only. Missing evidence is not zero. Replay results are not proof of
+improvement in live work. Counts retain their cohort and source date.
+
+Set **Quality snapshot** to a schema-version-1 JSON export on the selected host. The local
+process-learning exporter owns this file. Refresh reads the saved file without running an exam,
+fetching GitHub or starting an agent. Later source edits are not included until the next export.
+The export date stays visible; snapshots older than 24 hours show an age warning.
+
 ## Teams
 
 ![Teams tab](images/teams.png)
@@ -19,7 +31,7 @@ What needs you, then what is running. One line counts each group. Then:
 - **Recent runs.** Runs that ended or stopped, one line each. Tap one to open it.
 - **Done and idle**, the first mate, and any problem reading this host, each in a closed row.
 
-**Open** jumps to an agent; **Send a note…** posts a follow-up to it. The tab refreshes every 5 seconds.
+**Open** jumps to an agent. The tab refreshes every 5 seconds.
 
 ## Workflows
 
@@ -53,6 +65,7 @@ The plugin reads the machine of the daemon it is installed on. Change its folder
 | Setting | Default | What it is |
 | --- | --- | --- |
 | Repo folders | empty | Comma-separated. Every git repo directly inside is checked for a loop. Empty means this host's Paseo projects. |
+| Quality snapshot | empty | Optional path to the local quality export. Empty shows an explicit setup state. |
 | Run state folder | `~/.crew-flows` | Where each run's `*-state` folder is. The crewFlows manager writes here; a `loop.py` manifest may set its own `run_dir`. |
 | crewFlows skill | `~/.claude/plugins/marketplaces/max-personal/claudeConfig/skills/crew-flows` | Holds `skill:` briefs, the shared roles and `craft.md`. |
 
