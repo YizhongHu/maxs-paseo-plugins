@@ -4,8 +4,10 @@ import { Pressable, Text, View } from "react-native";
 import { AgentsTab } from "./agents-tab.client";
 import { TeamsTab } from "./teams-tab.client";
 import { WorkflowsTab } from "./workflows-tab.client";
+import { QualityTab } from "./quality-tab.client";
 
 const TABS: { id: string; label: string; Component: ComponentType<PluginSurfaceProps> }[] = [
+  { id: "quality", label: "Quality", Component: QualityTab },
   { id: "teams", label: "Teams", Component: TeamsTab },
   { id: "workflows", label: "Workflows", Component: WorkflowsTab },
   { id: "agents", label: "Agents", Component: AgentsTab },
