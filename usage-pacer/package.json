@@ -1,6 +1,6 @@
 {
   "name": "paseo-usage-pacer",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stop Claude and Codex agents before they use up a subscription's usage limits, and pace work across the week.",
   "license": "MIT",
   "repository": {

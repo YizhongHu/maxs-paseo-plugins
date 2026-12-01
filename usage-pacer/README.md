@@ -118,6 +118,14 @@ treated like a stale Paseo reading. With no earlier good reading the provider's 
 decision and steps the cap down over time, and the gate reason says why. A bad file never affects a provider whose Paseo reading is
 `available`.
 
+If the file has no Claude entry, the guard also checks the latest `usage-YYYY-MM.jsonl` in the sibling
+`smart-session` state folder. It accepts only an `upstream` or `paseo` reading tagged `login: "cli"`, with
+its original `fetchedAt` and all weekly limits. Smart Session polls Anthropic every three minutes and
+records at least a ten-minute heartbeat; the same 15-minute fallback limit applies. The guard reads
+the log on each run. It does not fetch credentials, start a poller, or update the reading's timestamp.
+This supports hosts where Paseo omits the Claude account, including 0.18.2 when the Claude command
+has arguments. Smart Session must be running on that host for this source to stay fresh.
+
 ## Pacing settings
 
 The pacing limits default to the `pacing.json` in `guard/`. Change them per host in
