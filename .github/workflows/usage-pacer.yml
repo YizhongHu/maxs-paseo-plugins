@@ -1,0 +1,26 @@
+name: Usage pacer
+
+on:
+  pull_request:
+    paths:
+      - usage-pacer/**
+      - .github/workflows/usage-pacer.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: usage-pacer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+      - run: npm run typecheck
+      - run: npm test
