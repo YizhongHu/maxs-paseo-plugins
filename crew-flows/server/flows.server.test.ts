@@ -136,6 +136,16 @@ describe("readFlows", () => {
     expect(stage("qa")).toMatchObject({ persist: false, reviews: "develop", always: false });
   });
 
+  it("runs a manifest that names no model on opus, as loop.py does", async () => {
+    const root = makeTempDir("crew-flows-root-");
+    repoOnMain(root, "bare", {
+      ".agents/crew-flows/crew-flows.json": JSON.stringify({ name: "bare", stages: [{ id: "build", brief: "build.md" }] }),
+      ".agents/crew-flows/build.md": "**Outcome:** built.\n",
+    });
+    const [flow] = (await readFlows({ roots: [root], repoDirs: [], skillDir: skillDir() })).flows;
+    expect(flow.stages[0]).toMatchObject({ model: "opus", thinking: "medium" });
+  });
+
   it("summarises a brief by its outcome line, its checks and its length", async () => {
     const root = makeTempDir("crew-flows-root-");
     traqx(root);
