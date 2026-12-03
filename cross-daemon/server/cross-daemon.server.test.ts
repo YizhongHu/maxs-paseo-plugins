@@ -104,6 +104,12 @@ afterEach(async () => {
 });
 
 describe("cross-daemon switch", () => {
+  it("keeps existing tools registered independently of the carrier adapter", async () => {
+    const plugin = startPlugin(on);
+    await plugin.settle();
+    await expect(plugin.callTool("list_workspaces", { daemon: "mac" })).resolves.toBeDefined();
+  });
+
   it("clears peers left from before a restart when the daemon starts switched off", async () => {
     const plugin = startPlugin(off, [mac]);
     await plugin.settle();

@@ -1,0 +1,73 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { peerSchema } from "./cross-daemon.shared";
+
+export const RELAY_CARRIER_PROTOCOL_VERSION = 1 as const;
+export const RELAY_CARRIER_CLIENT_VERSION = "0.18.2" as const;
+export const RELAY_CARRIER_DAEMON_VERSION = "0.18.2" as const;
+export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
+export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 256 * 1024;
+
+export const relayCarrierErrorCodes = [
+  "malformed",
+  "oversize",
+  "version-mismatch",
+  "unavailable",
+  "timeout",
+  "outcome-unknown",
+  "handler-error",
+] as const;
+
+const requestId = z.string().regex(/^[0-9a-f-]{36}$/i, "requestId must be a UUID");
+
+export const relayCarrierRequestSchema = z.object({
+  // Keep this field numeric here so the receiver can return a typed version-mismatch
+  // reply instead of turning a newer envelope into an indistinguishable malformed one.
+  protocolVersion: z.number().int().positive(),
+  requestId,
+  operation: z.string().min(1).max(128),
+  // Relative budget avoids comparing clocks belonging to different daemons.
+  deadlineMs: z.number().int().nonnegative(),
+  mutating: z.boolean(),
+  payload: z.unknown(),
+});
+
+const relayCarrierErrorSchema = z.object({
+  code: z.enum(relayCarrierErrorCodes),
+  message: z.string().min(1).max(512),
+  executionStarted: z.boolean(),
+});
+
+export const relayCarrierReplySchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("ok"),
+    protocolVersion: z.literal(RELAY_CARRIER_PROTOCOL_VERSION),
+    requestId,
+    payload: z.unknown(),
+  }),
+  z.object({
+    status: z.literal("error"),
+    protocolVersion: z.literal(RELAY_CARRIER_PROTOCOL_VERSION),
+    requestId,
+    error: relayCarrierErrorSchema,
+  }),
+]);
+
+export type RelayCarrierRequest = z.infer<typeof relayCarrierRequestSchema>;
+export type RelayCarrierReply = z.infer<typeof relayCarrierReplySchema>;
+
+export const relayCarrierRpc = defineRpc({
+  name: "cross-daemon.relay",
+  input: relayCarrierRequestSchema,
+  output: relayCarrierReplySchema,
+});
+
+export const relayCarrierTestTrigger = defineRpc({
+  name: "cross-daemon.test-relay-trigger",
+  input: z.object({
+    peer: peerSchema,
+    payload: z.unknown(),
+  }).strict(),
+  output: z.unknown(),
+});
+

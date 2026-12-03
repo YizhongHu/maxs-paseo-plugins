@@ -1,0 +1,404 @@
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
+import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
+import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
+import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import {
+  RELAY_CARRIER_CLIENT_VERSION,
+  RELAY_CARRIER_DAEMON_VERSION,
+  RELAY_CARRIER_MAX_REQUEST_BYTES,
+  RELAY_CARRIER_MAX_RESPONSE_BYTES,
+  RELAY_CARRIER_PROTOCOL_VERSION,
+  relayCarrierReplySchema,
+  relayCarrierRequestSchema,
+  type RelayCarrierReply,
+  type RelayCarrierRequest,
+} from "../shared/relay-carrier.shared";
+import type { Peer } from "../shared/cross-daemon.shared";
+
+export type RelayCarrierErrorCode =
+  | "malformed"
+  | "oversize"
+  | "version-mismatch"
+  | "unavailable"
+  | "timeout"
+  | "outcome-unknown"
+  | "handler-error";
+
+export class RelayCarrierError extends Error {
+  constructor(
+    readonly code: RelayCarrierErrorCode,
+    message: string,
+    readonly requestId?: string,
+    readonly causeCode?: RelayCarrierErrorCode,
+    readonly executionStarted?: boolean,
+  ) {
+    super(message);
+    this.name = "RelayCarrierError";
+  }
+}
+
+export interface RelayCarrierClient {
+  connect(): Promise<void>;
+  close(): Promise<void>;
+  getLastServerInfoMessage(): { version?: string | null; serverId?: string } | null;
+  invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
+}
+
+export interface RelayCarrierClientFactory {
+  create(config: DaemonClientConfig): RelayCarrierClient;
+}
+
+const runtimeRequire = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
+const sourceRequire = createRequire(join(process.cwd(), "package.json"));
+function resolveHostPackage(specifier: string): string {
+  try {
+    return runtimeRequire.resolve(specifier);
+  } catch {
+    return sourceRequire.resolve(specifier);
+  }
+}
+
+type NodeWebSocket = new (url: string, protocols?: string | string[], options?: { headers?: Record<string, string> }) => ReturnType<WebSocketFactory>;
+const nodeWebSocketFactory: WebSocketFactory = (url, options) => {
+  const clientRequire = createRequire(resolveHostPackage("@getpaseo/client/internal/daemon-client"));
+  const WebSocket = clientRequire("ws") as NodeWebSocket;
+  return new WebSocket(url, options?.protocols, { headers: options?.headers });
+};
+
+type DaemonClientModule = typeof import("@getpaseo/client/internal/daemon-client");
+type DaemonClientLoader = () => Promise<DaemonClientModule>;
+
+const loadDaemonClient: DaemonClientLoader = () => import("@getpaseo/client/internal/daemon-client");
+
+export function createHostDaemonClient(config: DaemonClientConfig, load: DaemonClientLoader = loadDaemonClient): RelayCarrierClient {
+  let client: RelayCarrierClient | undefined;
+  let closeRequested = false;
+  return {
+    async connect() {
+      // This is deliberately the only runtime adapter import. A missing host SDK must
+      // fail this carrier call, not prevent the rest of cross-daemon from loading.
+      const { DaemonClient } = await load();
+      const created = new DaemonClient({ ...config, webSocketFactory: nodeWebSocketFactory });
+      client = created;
+      if (closeRequested) {
+        await created.close();
+        return;
+      }
+      await client.connect();
+      if (closeRequested) await client.close();
+    },
+    async close() {
+      closeRequested = true;
+      await client?.close();
+    },
+    getLastServerInfoMessage() {
+      return client?.getLastServerInfoMessage() ?? null;
+    },
+    async invokePluginRpc(pluginId, method, input) {
+      if (!client) throw new Error("Paseo DaemonClient is not connected");
+      return client.invokePluginRpc(pluginId, method, input);
+    },
+  };
+}
+
+const defaultClientFactory: RelayCarrierClientFactory = {
+  create: createHostDaemonClient,
+};
+
+export interface RelayCarrierOptions {
+  clientFactory?: RelayCarrierClientFactory;
+  clientSdkVersion?: string | null;
+  daemonVersion?: string | null;
+  timeoutMs?: number;
+  peerPluginId?: string;
+  log?: (message: string) => void;
+}
+
+export interface RelayCarrierCallOptions {
+  requestId?: string;
+  deadlineAt: number;
+  mutating: boolean;
+}
+
+export interface RelayCarrierHandler {
+  (request: RelayCarrierRequest): Promise<unknown> | unknown;
+}
+
+function wireBytes(value: unknown): number {
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(value) ?? "null";
+  } catch {
+    throw new RelayCarrierError("malformed", "payload is not JSON serializable");
+  }
+  return new TextEncoder().encode(encoded).byteLength;
+}
+
+function assertRequestSize(request: RelayCarrierRequest): void {
+  if (wireBytes(request) > RELAY_CARRIER_MAX_REQUEST_BYTES) {
+    throw new RelayCarrierError("oversize", "relay carrier request exceeds the size limit", request.requestId);
+  }
+}
+
+function assertReplySize(reply: RelayCarrierReply): void {
+  if (wireBytes(reply) > RELAY_CARRIER_MAX_RESPONSE_BYTES) {
+    throw new RelayCarrierError("oversize", "relay carrier response exceeds the size limit");
+  }
+}
+
+const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
+  malformed: "relay carrier reply was unusable",
+  oversize: "relay carrier message exceeded the size limit",
+  "version-mismatch": "relay carrier version preflight failed",
+  unavailable: "relay carrier is unavailable",
+  timeout: "relay carrier deadline expired",
+  "outcome-unknown": "mutation outcome is unknown; reconcile before retrying",
+  "handler-error": "relay carrier handler failed",
+};
+
+function safeMessage(code: RelayCarrierErrorCode): string {
+  return SAFE_ERROR_MESSAGES[code];
+}
+
+export function relayCarrierErrorReply(
+  requestId: string,
+  code: RelayCarrierErrorCode,
+  message: string,
+  executionStarted = false,
+): RelayCarrierReply {
+  return {
+    status: "error",
+    protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
+    requestId,
+    error: { code, message: safeMessage(code), executionStarted },
+  };
+}
+
+export async function handleRelayCarrierRequest(
+  input: unknown,
+  handler: RelayCarrierHandler | undefined,
+  now = Date.now(),
+): Promise<RelayCarrierReply> {
+  const parsed = relayCarrierRequestSchema.safeParse(input);
+  if (!parsed.success) {
+    return relayCarrierErrorReply("00000000-0000-4000-8000-000000000000", "malformed", "invalid relay carrier envelope");
+  }
+  const request = parsed.data;
+  if (request.protocolVersion !== RELAY_CARRIER_PROTOCOL_VERSION) {
+    return relayCarrierErrorReply(request.requestId, "version-mismatch", "unsupported relay carrier protocol version");
+  }
+  try {
+    assertRequestSize(request);
+  } catch (error) {
+    const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("oversize", "request is too large", request.requestId);
+    return relayCarrierErrorReply(request.requestId, failure.code, failure.message);
+  }
+  if (request.deadlineMs <= 0) return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired");
+  if (!handler) return relayCarrierErrorReply(request.requestId, "unavailable", "relay carrier operation is unavailable");
+  const handlerStartedAt = Date.now();
+  const handlerBudget = Math.max(0, request.deadlineMs - Math.max(0, handlerStartedAt - now));
+  if (handlerBudget <= 0) return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const handlerPromise = Promise.resolve().then(() => handler(request));
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new RelayCarrierError("timeout", "relay carrier request deadline expired")), handlerBudget);
+    });
+    const payload = await Promise.race([handlerPromise, timeout]);
+    const reply = { status: "ok", protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: request.requestId, payload } as const;
+    const parsedReply = relayCarrierReplySchema.parse(reply);
+    assertReplySize(parsedReply);
+    if (Date.now() - now >= request.deadlineMs) {
+      return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired", true);
+    }
+    return parsedReply;
+  } catch (error) {
+    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, true);
+    return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", true);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function readLocalClientSdkVersion(): string | null {
+  return readPackageVersion("@getpaseo/client/internal/daemon-client", "@getpaseo/client", 8);
+}
+
+export function readPackageVersionFromEntrypoint(
+  entrypoint: string,
+  packageName: string,
+  maxDepth = 8,
+  readManifest: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): string | null {
+  let current = dirname(entrypoint);
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    try {
+      const packageJson = JSON.parse(readManifest(join(current, "package.json"))) as { name?: string; version?: string };
+      if (packageJson.name === packageName) return typeof packageJson.version === "string" ? packageJson.version : null;
+    } catch {
+      // A dist entrypoint commonly has no manifest; keep walking to the package root.
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function readPackageVersion(specifier: string, packageName: string, maxDepth: number): string | null {
+  try {
+    return readPackageVersionFromEntrypoint(resolveHostPackage(specifier), packageName, maxDepth);
+  } catch {
+    return null;
+  }
+}
+
+export function readLocalDaemonVersion(): string | null {
+  if (typeof process.env.PASEO_DAEMON_VERSION === "string" && process.env.PASEO_DAEMON_VERSION !== "") {
+    return process.env.PASEO_DAEMON_VERSION;
+  }
+  for (const [specifier, packageName] of [["@getpaseo/cli", "@getpaseo/cli"], ["@getpaseo/server/daemon-control", "@getpaseo/server"]] as const) {
+    const version = readPackageVersion(specifier, packageName, 8);
+    if (version !== null) return version;
+  }
+  return null;
+}
+
+export function assertLocalRelayCarrierVersion(options: Pick<RelayCarrierOptions, "clientSdkVersion" | "daemonVersion"> = {}): void {
+  const clientVersion = options.clientSdkVersion === undefined ? readLocalClientSdkVersion() : options.clientSdkVersion;
+  const daemonVersion = options.daemonVersion === undefined ? readLocalDaemonVersion() : options.daemonVersion;
+  if (clientVersion !== RELAY_CARRIER_CLIENT_VERSION) {
+    throw new RelayCarrierError("version-mismatch", `relay carrier requires @getpaseo/client ${RELAY_CARRIER_CLIENT_VERSION}; found ${clientVersion ?? "unknown"}`);
+  }
+  if (daemonVersion !== RELAY_CARRIER_DAEMON_VERSION) {
+    throw new RelayCarrierError("version-mismatch", `relay carrier requires Paseo daemon ${RELAY_CARRIER_DAEMON_VERSION}; found ${daemonVersion ?? "unknown"}`);
+  }
+}
+
+export function createRelayCarrier(options: RelayCarrierOptions = {}) {
+  const clientFactory = options.clientFactory ?? defaultClientFactory;
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const peerPluginId = options.peerPluginId ?? "cross-daemon";
+  const log = options.log ?? ((message) => console.error(`cross-daemon: ${message}`));
+
+  return {
+    async call(peer: Peer, operation: string, payload: unknown, callOptions: RelayCarrierCallOptions): Promise<unknown> {
+      assertLocalRelayCarrierVersion(options);
+      const requestId = callOptions.requestId ?? randomUUID();
+      const effectiveDeadlineAt = Math.min(callOptions.deadlineAt, Date.now() + timeoutMs);
+      const remaining = () => effectiveDeadlineAt - Date.now();
+      const initialBudget = remaining();
+      if (initialBudget <= 0) throw new RelayCarrierError("timeout", safeMessage("timeout"), requestId);
+      let client: RelayCarrierClient | undefined;
+      let dispatched = false;
+      const expiredError = () => new RelayCarrierError(
+        callOptions.mutating && dispatched ? "outcome-unknown" : "timeout",
+        safeMessage(callOptions.mutating && dispatched ? "outcome-unknown" : "timeout"),
+        requestId,
+        callOptions.mutating && dispatched ? "timeout" : undefined,
+      );
+      const awaitWithinDeadline = async <T>(promise: Promise<T>, budget: number): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expiredError()), budget);
+        });
+        try {
+          return await Promise.race([promise, timeout]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      try {
+        const setupBudget = remaining();
+        if (setupBudget <= 0) throw expiredError();
+        client = clientFactory.create({
+          ...peerConnectionConfig(peer),
+          clientId: `cross-daemon-carrier-${randomUUID()}`,
+          clientType: "cli",
+          password: peer.password,
+          connectTimeoutMs: setupBudget,
+          reconnect: { enabled: false },
+          // Paseo's Node daemon has a WebSocket implementation, but the plugin
+          // test/runtime process does not necessarily install one globally.
+          webSocketFactory: nodeWebSocketFactory,
+        });
+        await awaitWithinDeadline(client.connect(), setupBudget);
+        const beforeDispatch = remaining();
+        if (beforeDispatch <= 0) throw expiredError();
+        const peerVersion = client.getLastServerInfoMessage()?.version ?? null;
+        if (peerVersion !== RELAY_CARRIER_DAEMON_VERSION) {
+          throw new RelayCarrierError("version-mismatch", safeMessage("version-mismatch"), requestId);
+        }
+        const dispatchBudget = remaining();
+        if (dispatchBudget <= 0) throw expiredError();
+        const request: RelayCarrierRequest = {
+          protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
+          requestId,
+          operation,
+          deadlineMs: dispatchBudget,
+          mutating: callOptions.mutating,
+          payload,
+        };
+        assertRequestSize(request);
+        if (remaining() <= 0) throw expiredError();
+        dispatched = true;
+        const replyPromise = client.invokePluginRpc(peerPluginId, "cross-daemon.relay", request);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const responseBudget = remaining();
+        if (responseBudget <= 0) throw expiredError();
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expiredError()), responseBudget);
+        });
+        try {
+          const raw = await Promise.race([replyPromise, timeout]);
+          if (remaining() <= 0) throw expiredError();
+          const reply = relayCarrierReplySchema.safeParse(raw);
+          if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
+          assertReplySize(reply.data);
+          if (reply.data.status === "error") {
+            throw new RelayCarrierError(
+              reply.data.error.code,
+              safeMessage(reply.data.error.code),
+              requestId,
+              reply.data.error.executionStarted ? reply.data.error.code : undefined,
+              reply.data.error.executionStarted,
+            );
+          }
+          if (remaining() <= 0) throw expiredError();
+          return reply.data.payload;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (error) {
+        const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId);
+        const provenPreDispatch = failure.executionStarted === false;
+        const finalFailure = callOptions.mutating && dispatched && !provenPreDispatch
+          ? new RelayCarrierError("outcome-unknown", safeMessage("outcome-unknown"), requestId, failure.code)
+          : new RelayCarrierError(failure.code, safeMessage(failure.code), requestId, failure.causeCode);
+        log(`${finalFailure.code} request ${requestId}`);
+        throw finalFailure;
+      } finally {
+        await client?.close().catch(() => {});
+      }
+    },
+  };
+}
+
+function peerConnectionConfig(peer: Peer): Pick<DaemonClientConfig, "url" | "e2ee"> {
+  const offer = parseConnectionOfferFromUrl(peer.link);
+  if (!offer) return { url: peer.link };
+  return {
+    url: buildRelayWebSocketUrl({
+      endpoint: offer.relay.endpoint,
+      useTls: offer.relay.useTls !== false,
+      serverId: offer.serverId,
+      role: "client",
+    }),
+    e2ee: { enabled: true, daemonPublicKeyB64: offer.daemonPublicKeyB64 },
+  };
+}
+

@@ -9,7 +9,7 @@ import type { Peer } from "../shared/cross-daemon.shared";
 export interface PaseoDaemon {
   home: string;
   readOwnPeer(relayEnabled: boolean): Promise<Peer | null>;
-  readOwnIdentity(): Promise<{ name: string; serverId: string }>;
+  readOwnIdentity(): Promise<{ name: string; serverId: string; version?: string }>;
 }
 
 type DaemonFunction = (...args: unknown[]) => unknown;
@@ -21,7 +21,8 @@ function hasFunctions<Name extends string>(value: unknown, ...names: Name[]): va
 // Paseo starts the plugin process from a script inside @getpaseo/server, so the running daemon's own
 // packages resolve from there. The plugin API offers no pairing link, and the CLI is not always on PATH.
 async function importFromDaemon<Name extends string>(specifier: string, ...names: Name[]) {
-  const exports: unknown = await import(pathToFileURL(createRequire(process.argv[1]).resolve(specifier)).href);
+  const daemonRequire = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
+  const exports: unknown = await import(pathToFileURL(daemonRequire.resolve(specifier)).href);
   if (!hasFunctions(exports, ...names)) throw new Error(`${specifier} lacks ${names.join(", ")}`);
   return exports;
 }
@@ -61,7 +62,10 @@ export async function loadPaseoDaemon(): Promise<PaseoDaemon> {
     async readOwnIdentity() {
       const own = await readOwnPeer(true);
       if (!own) throw new Error("Paseo built no pairing link with the relay on");
-      return { name: own.name, serverId: own.serverId };
+      const requireFromDaemon = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
+      const packagePath = requireFromDaemon.resolve("@getpaseo/cli/package.json");
+      const version = Reflect.get(Object(requireFromDaemon(packagePath)), "version");
+      return { name: own.name, serverId: own.serverId, ...(typeof version === "string" ? { version } : {}) };
     },
   };
 }
@@ -71,7 +75,7 @@ const cliPackageSchema = z.object({ bin: z.object({ paseo: z.string() }) });
 // Run the CLI that ships with the running daemon, with the daemon's own Node, so a GUI-launched
 // daemon without paseo on its PATH can still use it.
 export function resolvePaseoCli(home: string): PaseoCliCommand {
-  const requireFromDaemon = createRequire(process.argv[1]);
+  const requireFromDaemon = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
   const packagePath = requireFromDaemon.resolve("@getpaseo/cli/package.json");
   const { bin } = cliPackageSchema.parse(requireFromDaemon(packagePath));
   return { command: process.execPath, args: [join(dirname(packagePath), bin.paseo)], home };

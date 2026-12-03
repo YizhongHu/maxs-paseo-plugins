@@ -1,11 +1,13 @@
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import {
   crossDaemonSettings,
   describeDaemon,
   grantAccess,
   listPeers,
   type Peer,
+  peerSchema,
   type PeerPasswordSource,
   setOwnPassword,
   setPeerPassword,
@@ -25,6 +27,9 @@ import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.
 import { installToolProxy } from "./tool-proxy.server";
 import { serveTools } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
+import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
+import { relayCarrierRpc, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { createRelayCarrier } from "./relay-carrier.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 
@@ -34,6 +39,7 @@ interface CrossDaemonDependencies {
   daemonSecretKey: Promise<Uint8Array>;
   cli: PaseoCli;
   ownDaemon(): Promise<DaemonIdentity>;
+  relayHandler?: RelayCarrierHandler;
 }
 
 function startToolServer(
@@ -60,17 +66,48 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
   const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon }));
+  let testPeer: Peer | undefined;
   toolServer.catch((error: unknown) => console.error("cross-daemon: the tool server did not start", error));
   const dropPeersNotAllowed = async () => {
     const { peers } = await stores;
     const switchedOnValues = switchedOnSettings(await settings.read());
     peers.keepOnly((serverId) => switchedOnValues !== null && isPeerAllowed(switchedOnValues, serverId, "outbound"));
   };
+
+  // This is the sole receiver entry point for the interim carrier. The operation
+  // remains unavailable until a future feature supplies a target handler; keeping
+  // the endpoint registered gives callers a typed, fail-closed response.
+  server.handle(relayCarrierRpc, async (input) => {
+    const daemon = await ownDaemon();
+    try {
+      assertLocalRelayCarrierVersion({ daemonVersion: daemon.version });
+    } catch (error) {
+      const code = error instanceof RelayCarrierError ? error.code : "version-mismatch";
+      console.error(`cross-daemon: relay carrier ${code}`);
+      const requestId = typeof input === "object" && input !== null && typeof Reflect.get(input, "requestId") === "string"
+        ? Reflect.get(input, "requestId") as string
+        : "00000000-0000-4000-8000-000000000000";
+      return relayCarrierErrorReply(requestId, code, "relay carrier version preflight failed");
+    }
+    return handleRelayCarrierRequest(input, relayHandler);
+  });
+
+  if (process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1") {
+    server.handle(relayCarrierTestTrigger, async ({ peer, payload }) => {
+      const offer = parseConnectionOfferFromUrl(peer.link);
+      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
+      if (testPeer && (testPeer.serverId !== peer.serverId || testPeer.link !== peer.link || testPeer.password !== peer.password)) {
+        throw new RelayCarrierError("unavailable", "test peer is not the configured paired peer");
+      }
+      testPeer = peerSchema.parse(testPeer ?? peer);
+      return createRelayCarrier().call(testPeer, "echo", payload, { deadlineAt: Date.now() + 15_000, mutating: false });
+    });
+  }
 
   // A plugin fault must not stop agents being created: they start without the cross-daemon tools.
   server.before("agent.create", async ({ request }) => {
