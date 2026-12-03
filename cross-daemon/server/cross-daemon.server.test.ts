@@ -6,13 +6,16 @@ import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../shared/cross-daemon.shared";
+import { RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
+import { createHostDaemonClient, createRelayCarrier, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type TargetExecutor } from "./target-registry.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
 const brs: Peer = { serverId: "srv_brs", name: "brs", link: "https://app.paseo.sh/#offer=YnJz" };
+const relayPeer: Peer = { serverId: "peer-1", name: "isolated-peer", link: "https://relay.test/peer", password: "test-only-password" };
 const testDaemonKey = randomBytes(32);
 
 type State = PluginSettingsState<typeof crossDaemonSettings.schema>;
@@ -24,8 +27,18 @@ const ready = (values: Partial<CrossDaemonSettings>, revision = "r1"): State => 
 const on = ready({ enabled: true });
 const off = ready({ enabled: false }, "r2");
 const invalid: State = { status: "invalid", revision: "r3", error: "schema version 9 is newer" };
+type RelayTestOptions = { daemonVersion?: string; relayHandler?: RelayCarrierHandler };
 
-function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Promise<string>, relayEnabled = true, daemonSecretKey: Uint8Array = testDaemonKey, targetExecutor?: TargetExecutor, register = registerCrossDaemon) {
+function startPlugin(
+  initial: State,
+  stored: Peer[] = [],
+  stateDirOverride?: Promise<string>,
+  relayEnabled = true,
+  daemonSecretKey: Uint8Array = testDaemonKey,
+  targetExecutor?: TargetExecutor,
+  register = registerCrossDaemon,
+  relayOptions: RelayTestOptions = {},
+) {
   const stateDir = join(makeTempDir("cd-"), "cross-daemon");
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(stateDir, "peers.json"), JSON.stringify(stored));
@@ -58,8 +71,9 @@ function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Pro
       },
       runLocal: async () => "[]",
     },
-    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: "0.18.2" }),
+    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: relayOptions.daemonVersion ?? "0.18.2" }),
     ...(targetExecutor ? { targetExecutor } : {}),
+    relayHandler: relayOptions.relayHandler,
   });
   stops.push(async () => {
     await dispose().catch(() => {});
@@ -448,6 +462,126 @@ describe("passwords at rest", () => {
     await plugin.settle();
     expect(errors.mock.calls.flat().join("\n")).toContain("Password for mac");
     await expect(plugin.call("cross-daemon.list-peers")).resolves.toEqual({ peers: [{ serverId: "srv_mac", name: "mac", password: "unreadable" }] });
+  });
+});
+
+describe("registered relay carrier handler", () => {
+  const request = (overrides: Record<string, unknown> = {}) => ({
+    protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
+    requestId: "00000000-0000-4000-8000-000000000000",
+    operation: "echo",
+    deadlineMs: 1000,
+    mutating: false,
+    payload: null,
+    ...overrides,
+  });
+
+  const startRelayPlugin = (relayHandler: RelayCarrierHandler) => startPlugin(on, [], undefined, true, testDaemonKey, undefined, registerCrossDaemon, {
+    daemonVersion: "0.18.2",
+    relayHandler,
+  });
+
+  it("returns a typed malformed error through the registered RPC handler", async () => {
+    const handler = vi.fn(async () => "unexpected");
+    const plugin = startRelayPlugin(handler);
+    await expect(plugin.call("cross-daemon.relay", { malformed: true })).resolves.toMatchObject({
+      status: "error",
+      error: { code: "malformed" },
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized requests before forwarding and oversized responses at the registered handler", async () => {
+    const requestHandler = vi.fn(async () => "unexpected");
+    const requestPlugin = startRelayPlugin(requestHandler);
+    await expect(requestPlugin.call("cross-daemon.relay", request({ payload: "x".repeat(300_000) }))).resolves.toMatchObject({
+      status: "error",
+      error: { code: "oversize" },
+    });
+    expect(requestHandler).not.toHaveBeenCalled();
+
+    const responseHandler = vi.fn(async () => "x".repeat(300_000));
+    const responsePlugin = startRelayPlugin(responseHandler);
+    await expect(responsePlugin.call("cross-daemon.relay", request())).resolves.toMatchObject({
+      status: "error",
+      error: { code: "oversize" },
+    });
+    expect(responseHandler).toHaveBeenCalledOnce();
+  });
+
+  it("fails closed for mismatched and unknown protocol versions through the registered handler", async () => {
+    const handler = vi.fn(async () => "unexpected");
+    const plugin = startRelayPlugin(handler);
+    for (const protocolVersion of [RELAY_CARRIER_PROTOCOL_VERSION + 1, 99]) {
+      await expect(plugin.call("cross-daemon.relay", request({ protocolVersion }))).resolves.toMatchObject({
+        status: "error",
+        error: { code: "version-mismatch" },
+      });
+    }
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("returns a typed adapter error while the registered plugin remains usable", async () => {
+    const plugin = startPlugin(off);
+    const adapter = createHostDaemonClient({ url: relayPeer.link } as never, async () => {
+      throw new Error("adapter import failed");
+    });
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2",
+      daemonVersion: "0.18.2",
+      clientFactory: { create: () => adapter },
+      log: () => {},
+    });
+    await expect(carrier.call(relayPeer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }))
+      .rejects.toMatchObject({ name: "RelayCarrierError", code: "unavailable" });
+    await expect(plugin.call("cross-daemon.describe")).resolves.toMatchObject({ switchedOn: false });
+  });
+
+  it("drops an expired deadline at the registered receiver before invoking the handler", async () => {
+    const handler = vi.fn(async () => "unexpected");
+    const plugin = startRelayPlugin(handler);
+    const clock = vi.spyOn(Date, "now").mockReturnValueOnce(1000).mockReturnValueOnce(1002).mockReturnValue(1002);
+    try {
+      await expect(plugin.call("cross-daemon.relay", request({ deadlineMs: 1 }))).resolves.toMatchObject({
+        status: "error",
+        error: { code: "timeout" },
+      });
+      expect(handler).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("returns outcome-unknown through the real carrier wrapper without retrying a mutation", async () => {
+    let handlerCalls = 0;
+    let wrapperCalls = 0;
+    const receiver = startRelayPlugin(async () => {
+      handlerCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return "late";
+    });
+    const clientFactory: RelayCarrierClientFactory = {
+      create: () => ({
+        connect: async () => {},
+        close: async () => {},
+        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        invokePluginRpc: async (_pluginId, _method, input) => {
+          wrapperCalls += 1;
+          return receiver.call("cross-daemon.relay", input);
+        },
+      }),
+    };
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2",
+      daemonVersion: "0.18.2",
+      timeoutMs: 100,
+      clientFactory,
+      log: () => {},
+    });
+    await expect(carrier.call(relayPeer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true }))
+      .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "outcome-unknown" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect({ handlerCalls, wrapperCalls }).toEqual({ handlerCalls: 1, wrapperCalls: 1 });
   });
 });
 
