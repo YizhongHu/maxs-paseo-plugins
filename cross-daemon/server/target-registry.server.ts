@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   TARGET_REGISTRY_MAX_REQUEST_BYTES,
   TARGET_REGISTRY_MAX_RESPONSE_BYTES,
+  TARGET_REGISTRY_OVERSIZE_HINT,
   targetCallRequestSchema,
   targetRegistrationSchema,
   targetRequestSchema,
@@ -41,7 +42,7 @@ function bytes(value: unknown): number {
   try {
     return new TextEncoder().encode(JSON.stringify(value) ?? "null").byteLength;
   } catch {
-    throw new TargetRegistryError("oversize", "target message is not JSON serializable");
+    throw new TargetRegistryError("oversize", TARGET_REGISTRY_OVERSIZE_HINT);
   }
 }
 
@@ -112,7 +113,7 @@ function safeTargetError(code: TargetErrorCode, executionStarted = false): Targe
     timeout: "target request timed out",
     "outcome-unknown": "target mutation outcome is unknown; reconcile before retrying",
     "manifest-drift": "target manifest changed; rediscover before calling",
-    oversize: "target message exceeded the size limit",
+    oversize: TARGET_REGISTRY_OVERSIZE_HINT,
     "unknown-registration": "target registration is unknown or disabled",
   }[code], executionStarted);
 }
@@ -131,7 +132,12 @@ function assertDeadline(context: TargetExecutionContext): void {
 
 function classifyFailure(error: unknown, phase: DispatchPhase, mutating: boolean): TargetRegistryError {
   if (error instanceof TargetRegistryError && error.code === "outcome-unknown") return error;
-  if (mutating && phase.dispatched) return safeTargetError("outcome-unknown", true);
+  if (mutating && phase.dispatched) {
+    if (error instanceof TargetRegistryError && error.code === "oversize") {
+      return new TargetRegistryError("outcome-unknown", TARGET_REGISTRY_OVERSIZE_HINT, true);
+    }
+    return safeTargetError("outcome-unknown", true);
+  }
   if (error instanceof TargetRegistryError) return error;
   if (error instanceof Error && error.name === "AbortError") return safeTargetError("timeout");
   return safeTargetError("unavailable");
@@ -328,7 +334,7 @@ type Session = {
 
 export interface TargetExecutor {
   execute(request: TargetRequest, context?: TargetExecutionContext): Promise<{ manifest: string; result: unknown }>;
-  discover(name: string, context?: TargetExecutionContext): Promise<{ manifest: string; tools: unknown[] }>;
+  discover(name: string, context?: TargetExecutionContext, options?: { allowDisabled?: boolean; verifyManifest?: boolean }): Promise<{ manifest: string; tools: unknown[] }>;
 }
 
 export function createTargetExecutor(options: { registry: TargetRegistry; fetch?: TargetFetch }): TargetExecutor {
@@ -375,9 +381,9 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
   };
 
-  const getEnabled = (name: string): TargetRegistration => {
+  const getTarget = (name: string, allowDisabled = false): TargetRegistration => {
     const target = options.registry.get(name);
-    if (!target || !target.enabled) throw safeTargetError("unknown-registration");
+    if (!target || (!allowDisabled && !target.enabled)) throw safeTargetError("unknown-registration");
     return target;
   };
 
@@ -497,8 +503,8 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
   };
 
-  const discoverWithContext = async (name: string, context: TargetExecutionContext) => {
-    const target = getEnabled(name);
+  const discoverWithContext = async (name: string, context: TargetExecutionContext, allowDisabled: boolean, verifyManifest: boolean) => {
+    const target = getTarget(name, allowDisabled);
     const tools: unknown[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
@@ -513,17 +519,17 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       if (page === MAX_PAGINATED_TOOL_PAGES - 1) throw safeTargetError("oversize");
     }
     const manifest = targetManifestVersion(tools);
-    if (target.manifest.version !== manifest) throw safeTargetError("manifest-drift");
+    if (verifyManifest && target.manifest.version !== manifest) throw safeTargetError("manifest-drift");
     return { manifest, tools };
   };
 
   return {
-    async discover(name, parent) {
-      const target = getEnabled(name);
+    async discover(name, parent, options = {}) {
+      const target = getTarget(name, options.allowDisabled === true);
       const { context, cleanup } = createContext(target, parent);
       let failed = false;
       try {
-        return await discoverWithContext(name, context);
+        return await discoverWithContext(name, context, options.allowDisabled === true, options.verifyManifest !== false);
       } catch (error) {
         failed = true;
         throw error;
@@ -533,13 +539,13 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     },
     async execute(input, parent) {
       const request = targetRequestSchema.parse(input);
-      const target = getEnabled(request.request.target);
+      const target = getTarget(request.request.target);
       const { context, cleanup } = createContext(target, parent);
       const phase: DispatchPhase = { dispatched: false };
       const callPhase: DispatchPhase = { dispatched: false };
       let failed = false;
       try {
-        const discovered = await discoverWithContext(target.name, context);
+        const discovered = await discoverWithContext(target.name, context, false, true);
         if (request.request.expectedManifest && request.request.expectedManifest !== discovered.manifest) throw safeTargetError("manifest-drift");
         if (request.kind === "tools/list") {
           const response = { manifest: discovered.manifest, result: { tools: discovered.tools } };
@@ -549,7 +555,9 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
         const call = targetCallRequestSchema.parse(request.request);
         const result = validateCallResult(await requestMcp(target, "tools/call", { name: call.name, arguments: call.arguments }, true, context, callPhase));
         const response = targetResponseSchema.parse({ manifest: discovered.manifest, result });
-        if (bytes(response) > target.maxResponseBytes) throw safeTargetError("outcome-unknown", true);
+        if (bytes(response) > target.maxResponseBytes) {
+          throw new TargetRegistryError("outcome-unknown", TARGET_REGISTRY_OVERSIZE_HINT, true);
+        }
         return response;
       } catch (error) {
         failed = true;
@@ -586,14 +594,15 @@ function validateTargetRelayBinding(request: { operation: string; mutating: bool
 
 export function targetRelayHandler(executor: TargetExecutor): RelayCarrierHandler {
   return async (request, context?: RelayCarrierHandlerContext) => {
-    if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+    if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
     const targetRequest = validateTargetRelayBinding(request);
     try {
       return await executor.execute(targetRequest, context);
     } catch (error) {
       if (error instanceof TargetRegistryError) {
         const code = error.executionStarted && error.code !== "outcome-unknown" ? "outcome-unknown" : error.code;
-        throw new RelayCarrierError(code, error.message, undefined, undefined, error.executionStarted || code === "outcome-unknown");
+        const causeCode = error.code === "outcome-unknown" && error.message === TARGET_REGISTRY_OVERSIZE_HINT ? "oversize" : undefined;
+        throw new RelayCarrierError(code, error.message, undefined, causeCode, error.executionStarted || code === "outcome-unknown");
       }
       throw error;
     }
@@ -606,7 +615,7 @@ export function installTestTargetsFromEnvironment(registry: TargetRegistry): voi
   if (!raw) throw new Error("test target hook requires PASEO_CROSS_DAEMON_TEST_CONFIG");
   const parsed = JSON.parse(raw) as unknown;
   if (typeof parsed !== "object" || parsed === null) throw new Error("invalid test target configuration");
-  for (const name of ["test-alpha", "test-beta"] as const) {
+  for (const name of ["test-alpha", "test-beta", "test-disabled"] as const) {
     const config = (parsed as Record<string, unknown>)[name];
     if (typeof config !== "object" || config === null) throw new Error(`missing fixed test target ${name}`);
     registry.register({ ...(config as TargetRegistration), name });

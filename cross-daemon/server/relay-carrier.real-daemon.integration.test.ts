@@ -3,10 +3,10 @@ import { createServer as createHttpServer, type IncomingMessage } from "node:htt
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { loadavg, tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -97,9 +97,10 @@ type SlowCallObservation = { value: string; started: boolean; aborted: boolean; 
 type ActiveToolCall = { aborted: boolean; observation?: SlowCallObservation };
 type McpSession = { transport: StreamableHTTPServerTransport; server: McpServer; activeCall?: ActiveToolCall };
 
-async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; close(): Promise<void> }> {
+async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; close(): Promise<void> }> {
   const tools = [{ name: toolName, description: `${toolName} test tool`, inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
   let authorized = false;
+  let contacted = false;
   let slowAborted = false;
   let slowCommits = 0;
   const slowCalls: SlowCallObservation[] = [];
@@ -107,6 +108,7 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   const httpServer = createHttpServer(async (request, response) => {
     try {
       if (request.url !== "/mcp" || request.method !== "POST") { response.writeHead(404).end(); return; }
+      contacted = true;
       if (authorization && request.headers.authorization !== authorization) { response.writeHead(401).end(); return; }
       if (authorization) authorized = true;
       const body = await readBody(request);
@@ -172,8 +174,9 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   const discovered = (await probe.listTools()).tools;
   await probeTransport.close();
   authorized = false;
+  contacted = false;
   const manifest = targetManifestVersion(discovered);
-  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), close };
+  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), close };
 }
 
 async function installCrossDaemon(home: string): Promise<void> {
@@ -212,7 +215,53 @@ async function invokePlugin(peer: { serverId: string; url: string }, method: str
   }
 }
 
-afterEach(async () => {
+async function processRssBytes(pid: number | undefined): Promise<number> {
+  if (!pid) return 0;
+  try {
+    const { stdout } = await execFile("ps", ["-o", "rss=", "-p", String(pid)]);
+    const kib = Number.parseInt(stdout.trim(), 10);
+    return Number.isFinite(kib) ? kib * 1024 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function measureReplySize(a: { serverId: string; url: string }, b: { serverId: string; url: string }, sizeBytes: number): Promise<{ status: "PASS" | "OVERSIZE"; elapsedMs: number; peakRssMiB: number; error?: string }> {
+  let peakRssBytes = process.memoryUsage().rss;
+  let sample = Promise.resolve();
+  const sampleRss = () => {
+    sample = sample.then(async () => {
+      const values = await Promise.all([processRssBytes(process.pid), ...daemons.map((child) => processRssBytes(child.pid))]);
+      peakRssBytes = Math.max(peakRssBytes, ...values);
+    });
+    return sample;
+  };
+  await sampleRss();
+  const timer = setInterval(() => { void sampleRss(); }, 25);
+  const startedAt = performance.now();
+  let status: "PASS" | "OVERSIZE";
+  let errorText: string | undefined;
+  try {
+    const result = await invokePlugin(a, "cross-daemon.test-relay-trigger", {
+      peer: { serverId: b.serverId, name: "isolated-b", link: b.url },
+      payload: { replySizeBytes: sizeBytes },
+    });
+    expect(result).toEqual({ operation: "echo", payload: "x".repeat(sizeBytes), mutating: false, serverId: b.serverId });
+    status = "PASS";
+  } catch (error) {
+    status = "OVERSIZE";
+    errorText = String(error);
+  } finally {
+    clearInterval(timer);
+    await sampleRss();
+  }
+  return { status, elapsedMs: performance.now() - startedAt, peakRssMiB: peakRssBytes / 1024 / 1024, ...(errorText ? { error: errorText } : {}) };
+}
+
+let cleanupPromise: Promise<void> | undefined;
+async function cleanupIsolatedResources(): Promise<void> {
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
   const children = daemons.splice(0);
   for (const child of children) child.kill("SIGTERM");
   await new Promise((resolvePromise) => setTimeout(resolvePromise, 1_000));
@@ -222,7 +271,22 @@ afterEach(async () => {
     await paseo(["daemon", "stop", "--home", home], 10_000).catch(() => {});
     await rm(home, { recursive: true, force: true });
   }
-});
+  })();
+  await cleanupPromise;
+  cleanupPromise = undefined;
+}
+
+function emergencyStopChildren(exitCode: number): void {
+  for (const child of daemons.splice(0)) child.kill("SIGKILL");
+  for (const target of targetServers.splice(0)) void target.close().catch(() => {});
+  process.exit(exitCode);
+}
+
+process.once("SIGTERM", () => emergencyStopChildren(143));
+process.once("SIGINT", () => emergencyStopChildren(130));
+
+afterEach(cleanupIsolatedResources);
+afterAll(cleanupIsolatedResources);
 
 describe("real isolated-daemon relay carrier", () => {
   it.skipIf(!enabled)("round-trips A -> paired B -> A through DaemonClient.invokePluginRpc", async () => {
@@ -249,15 +313,22 @@ describe("real isolated-daemon relay carrier", () => {
     });
     expect(resultAB).toEqual({ operation: "echo", payload: { direction: "A-to-B", value: "real-daemon" }, mutating: false, serverId: b.serverId });
     expect(resultBA).toEqual({ operation: "echo", payload: { direction: "B-to-A", value: "real-daemon" }, mutating: false, serverId: a.serverId });
+    for (const sizeMiB of [1, 2, 4]) {
+      const measurement = await measureReplySize(a, b, sizeMiB * 1024 * 1024);
+      console.log(`REAL_DAEMON_REPLY_SIZE_SUMMARY sizeMiB=${sizeMiB} status=${measurement.status} elapsedMs=${Math.round(measurement.elapsedMs)} peakRssMiB=${measurement.peakRssMiB.toFixed(1)} load1m=${loadavg()[0].toFixed(1)}`);
+      expect(measurement.status).toBe("PASS");
+    }
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
-  }, 120_000);
+  }, 300_000);
 
   it.skipIf(!enabled)("forwards two real Streamable HTTP MCP targets through A -> B -> A", async () => {
     const alpha = await startMcpTarget("alpha_echo", "ALPHA", undefined, { slowMs: 3_000, controlSlowMs: 100 });
     const beta = await startMcpTarget("beta_echo", "BETA", "SYNTHETIC_BETA_AUTH_CANARY");
+    const disabled = await startMcpTarget("disabled_echo", "DISABLED");
     const targetConfig = JSON.stringify({
       "test-alpha": { url: alpha.url, manifest: { version: alpha.manifest, tools: alpha.tools }, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: {} },
       "test-beta": { url: beta.url, manifest: { version: beta.manifest, tools: beta.tools }, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: { authorization: "SYNTHETIC_BETA_AUTH_CANARY" } },
+      "test-disabled": { url: disabled.url, manifest: { version: disabled.manifest, tools: disabled.tools }, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: false, headers: {} },
     });
     const homeA = await mkdtemp(`${tmpdir()}/paseo-target-a-`);
     const homeB = await mkdtemp(`${tmpdir()}/paseo-target-b-`);
@@ -273,7 +344,7 @@ describe("real isolated-daemon relay carrier", () => {
     const a = await pairing(homeA);
     const b = await pairing(homeB);
     const peer = { serverId: b.serverId, name: "target-b", link: b.url };
-    const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta", name?: string, value = "through-carrier") => ({
+    const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta" | "test-disabled", name?: string, value = "through-carrier") => ({
       peer,
       request: kind === "tools/list"
         ? { kind, request: { target, expectedManifest: target === "test-alpha" ? alpha.manifest : beta.manifest } }
@@ -288,6 +359,26 @@ describe("real isolated-daemon relay carrier", () => {
     expect(alphaCall).toEqual({ manifest: alpha.manifest, result: { content: [{ type: "text", text: "ALPHA:through-carrier" }] } });
     expect(betaCall).toEqual({ manifest: beta.manifest, result: { content: [{ type: "text", text: "BETA:through-carrier" }] } });
     expect(beta.wasAuthorized()).toBe(true);
+    const disabledOutcome = await (async () => {
+      try {
+        await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-disabled"));
+        return "unexpected-success";
+      } catch (error) {
+        return String(error);
+      }
+    })();
+    expect(disabledOutcome).toContain("target registration is unknown or disabled");
+    expect(disabled.wasContacted()).toBe(false);
+    const policyOutcomes = await Promise.all(["create", "change", "enable"].map(async (action) => {
+      try {
+        await invokePlugin(a, "cross-daemon.test-target-policy", { peer, action });
+        return "unexpected-success";
+      } catch (error) {
+        return String(error);
+      }
+    }));
+    expect(policyOutcomes.every((outcome) => outcome.includes("relay carrier is unavailable"))).toBe(true);
+    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS create/change/enable=denied disabled=not-contacted; exitCode=0`);
     const slowOutcome = await (async () => {
       try {
         return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow"))) };

@@ -7,7 +7,9 @@ export const RELAY_CARRIER_PROTOCOL_VERSION = 1 as const;
 export const RELAY_CARRIER_CLIENT_VERSION = "0.18.2" as const;
 export const RELAY_CARRIER_DAEMON_VERSION = "0.18.2" as const;
 export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
-export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 256 * 1024;
+// Four MiB payloads pass with headroom; the eight MiB measurement remains the typed boundary case.
+export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 64 * 1024;
+export const RELAY_CARRIER_OVERSIZE_HINT = "reply too large: page or filter (keys/limit/includeBody=false)";
 // Keep the receiver timer well below Node's signed 32-bit setTimeout limit.
 export const RELAY_CARRIER_MAX_DEADLINE_MS = 120_000;
 
@@ -83,10 +85,16 @@ export const relayCarrierTestTargetTrigger = defineRpc({
   input: z.object({
     peer: peerSchema,
     request: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("tools/list"), request: targetListRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta"]) }) }),
-      z.object({ kind: z.literal("tools/call"), request: targetCallRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta"]) }) }),
+      z.object({ kind: z.literal("tools/list"), request: targetListRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled"]) }) }),
+      z.object({ kind: z.literal("tools/call"), request: targetCallRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled"]) }) }),
     ]),
   }).strict(),
+  output: z.unknown(),
+});
+
+export const relayCarrierTestPolicyTrigger = defineRpc({
+  name: "cross-daemon.test-target-policy",
+  input: z.object({ peer: peerSchema, action: z.enum(["create", "change", "enable"]) }).strict(),
   output: z.unknown(),
 });
 

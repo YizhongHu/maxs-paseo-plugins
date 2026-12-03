@@ -13,6 +13,7 @@ import {
   RELAY_CARRIER_MAX_RESPONSE_BYTES,
   RELAY_CARRIER_MAX_DEADLINE_MS,
   RELAY_CARRIER_PROTOCOL_VERSION,
+  RELAY_CARRIER_OVERSIZE_HINT,
   relayCarrierReplySchema,
   relayCarrierRequestSchema,
   type RelayCarrierReply,
@@ -160,7 +161,7 @@ function assertReplySize(reply: RelayCarrierReply): void {
 
 const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
   malformed: "relay carrier reply was unusable",
-  oversize: "relay carrier message exceeded the size limit",
+  oversize: RELAY_CARRIER_OVERSIZE_HINT,
   "version-mismatch": "relay carrier version preflight failed",
   unavailable: "relay carrier is unavailable",
   timeout: "relay carrier deadline expired",
@@ -170,7 +171,8 @@ const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
   "unknown-registration": "target registration is unknown or disabled",
 };
 
-function safeMessage(code: RelayCarrierErrorCode): string {
+function safeMessage(code: RelayCarrierErrorCode, causeCode?: RelayCarrierErrorCode): string {
+  if (causeCode === "oversize") return RELAY_CARRIER_OVERSIZE_HINT;
   return SAFE_ERROR_MESSAGES[code];
 }
 
@@ -179,12 +181,13 @@ export function relayCarrierErrorReply(
   code: RelayCarrierErrorCode,
   message: string,
   executionStarted = false,
+  causeCode?: RelayCarrierErrorCode,
 ): RelayCarrierReply {
   return {
     status: "error",
     protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
     requestId,
-    error: { code, message: safeMessage(code), executionStarted },
+    error: { code, message: safeMessage(code, causeCode), executionStarted },
   };
 }
 
@@ -235,7 +238,7 @@ export async function handleRelayCarrierRequest(
     }
     return parsedReply;
   } catch (error) {
-    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? true);
+    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? true, error.causeCode);
     return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", true);
   } finally {
     if (timer) clearTimeout(timer);
@@ -381,7 +384,9 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           if (reply.data.status === "error") {
             throw new RelayCarrierError(
               reply.data.error.code,
-              safeMessage(reply.data.error.code),
+              reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT
+                ? RELAY_CARRIER_OVERSIZE_HINT
+                : safeMessage(reply.data.error.code),
               requestId,
               reply.data.error.executionStarted ? reply.data.error.code : undefined,
               reply.data.error.executionStarted,

@@ -5,6 +5,7 @@ import { createPaseoCli } from "./server/paseo-cli.server";
 import { readDaemonSecretKey } from "./server/daemon-secret-key.server";
 import { loadPaseoDaemon, resolvePaseoCli } from "./server/paseo-daemon.server";
 import { createTargetExecutor, createTargetRegistry, installTestTargetsFromEnvironment } from "./server/target-registry.server";
+import { RelayCarrierError } from "./server/relay-carrier.server";
 
 // Registrations and credentials stay process-local and never enter a relay envelope.
 export const laptopTargetRegistry = createTargetRegistry();
@@ -28,10 +29,23 @@ export default function contribute(server: PluginServerContext) {
     // target registry or forwarding arbitrary plugin calls.
     relayHandler: process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1"
       ? async (request) => {
+          if (request.operation !== "echo") {
+            throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
+          }
           const identity = await (await daemon).readOwnIdentity();
-          return { operation: request.operation, payload: request.payload, mutating: request.mutating, serverId: identity.serverId };
+          const requestedReplySize = typeof request.payload === "object" && request.payload !== null
+            && Number.isSafeInteger(Reflect.get(request.payload, "replySizeBytes"))
+            ? Reflect.get(request.payload, "replySizeBytes") as number
+            : undefined;
+          return {
+            operation: request.operation,
+            payload: requestedReplySize === undefined ? request.payload : "x".repeat(requestedReplySize),
+            mutating: request.mutating,
+            serverId: identity.serverId,
+          };
         }
       : undefined,
     targetExecutor: laptopTargetExecutor,
+    targetRegistry: laptopTargetRegistry,
   });
 }

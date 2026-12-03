@@ -99,8 +99,10 @@ packages provide the existing plugin/protocol typings and are not used to resolv
 No existing test or typing relies on mixing those packages with the carrier's client pin.
 
 Each request carries protocol version, UUID request ID, operation, a relative deadline budget,
-mutating flag and payload. Requests and responses are capped at 256 KiB; responses are checked before the
-reply is forwarded.
+mutating flag and payload. Requests remain capped at 256 KiB. The carrier response envelope allows
+4 MiB target replies plus envelope overhead; each registration defaults to a 256 KiB response cap
+and may configure up to 4 MiB. Oversize replies use the typed hint
+`reply too large: page or filter (keys/limit/includeBody=false)` and are never truncated.
 Replies echo the request ID and use typed errors for malformed, oversize, version mismatch,
 unavailable, timeout, outcome-unknown, handler failures, manifest drift and unknown registrations.
 A timed-out or lost mutating reply is
@@ -306,12 +308,33 @@ the target's shorter registration deadline is combined with that parent context.
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
 password are the trust gate, as with the existing cross-daemon operations.
 
-The only target-population path in this PR is the off-by-default, test-only hook enabled by
-`PASEO_CROSS_DAEMON_TEST_TARGETS=1` plus its temporary configuration environment variable. It
-registers exactly `test-alpha` and `test-beta` for the isolated real-daemon test; it is not a
-settings or UI path. Production activation still needs a reviewed configuration surface in a
-follow-up slice. The MCP SDK is a devDependency used only by that test server; the plugin runtime
-uses the small handwritten client above.
+The production population path is host-scoped `cross-daemon` settings. Each typed registration has
+a stable name, loopback HTTP URL, deadline and byte limits, an optional approved manifest pin, an
+`enabled` flag defaulting to `false`, and `headerRefs`. Header references name values in the sealed
+`target-headers.json` store; header values, URLs and ports remain laptop-local. A registration with
+no approved manifest cannot be enabled. The settings screen's **Discover** action calls the
+laptop-local discovery RPC, then saves the returned manifest as the explicit approval pin. A later
+tools/list mismatch is `manifest-drift` and remains unavailable until the user approves again.
+
+For documentation, a disabled local MCP example is:
+
+```json
+{
+  "name": "example-target",
+  "url": "http://127.0.0.1:<port>/mcp",
+  "deadlineMs": 30000,
+  "maxRequestBytes": 262144,
+  "maxResponseBytes": 262144,
+  "manifest": null,
+  "enabled": false,
+  "headerRefs": { "authorization": "example-token" }
+}
+```
+
+This example is documentation only and is never contacted by the plugin. Discovery and header
+storage are local RPCs; the registered relay handler accepts only `mcp.tools/list` and
+`mcp.tools/call`. No relay call can create, change or enable a registration. The MCP SDK remains a
+devDependency used only by the isolated test server; the plugin runtime uses the handwritten client.
 
 ## License
 

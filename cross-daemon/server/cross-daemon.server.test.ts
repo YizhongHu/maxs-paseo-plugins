@@ -6,11 +6,12 @@ import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../shared/cross-daemon.shared";
-import { RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
+import { RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
+import { TARGET_REGISTRY_MAX_RESPONSE_BYTES, targetRegistrationConfigSchema, type TargetRegistrationConfig } from "../shared/target-registry.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
 import { createHostDaemonClient, createRelayCarrier, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
-import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type TargetExecutor } from "./target-registry.server";
+import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -38,6 +39,7 @@ function startPlugin(
   targetExecutor?: TargetExecutor,
   register = registerCrossDaemon,
   relayOptions: RelayTestOptions = {},
+  targetRegistry?: TargetRegistry,
 ) {
   const stateDir = join(makeTempDir("cd-"), "cross-daemon");
   mkdirSync(stateDir, { recursive: true });
@@ -74,6 +76,7 @@ function startPlugin(
     ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: relayOptions.daemonVersion ?? "0.18.2" }),
     ...(targetExecutor ? { targetExecutor } : {}),
     relayHandler: relayOptions.relayHandler,
+    ...(targetRegistry ? { targetRegistry } : {}),
   });
   stops.push(async () => {
     await dispose().catch(() => {});
@@ -500,7 +503,7 @@ describe("registered relay carrier handler", () => {
     });
     expect(requestHandler).not.toHaveBeenCalled();
 
-    const responseHandler = vi.fn(async () => "x".repeat(300_000));
+    const responseHandler = vi.fn(async () => "x".repeat(RELAY_CARRIER_MAX_RESPONSE_BYTES + 1));
     const responsePlugin = startRelayPlugin(responseHandler);
     await expect(responsePlugin.call("cross-daemon.relay", request())).resolves.toMatchObject({
       status: "error",
@@ -676,5 +679,119 @@ describe("registered relay target dispatch", () => {
     expect(reply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
     expect(receivedContext?.signal).toBeDefined();
     expect(writes).toBe(0);
+  });
+});
+
+describe("registered target configuration through the production RPC entrypoint", () => {
+  const configTools = [{ name: "echo", inputSchema: { type: "object" } }];
+  const configManifest = targetManifestVersion(configTools);
+  const configTarget = (overrides: Partial<TargetRegistrationConfig> = {}): TargetRegistrationConfig => targetRegistrationConfigSchema.parse({
+    name: "example-target",
+    url: "http://127.0.0.1:43123/mcp",
+    deadlineMs: 500,
+    maxRequestBytes: 4096,
+    manifest: { version: configManifest, tools: configTools },
+    enabled: false,
+    headerRefs: {},
+    ...overrides,
+  });
+  const relayRequest = (operation: string, payload: unknown, mutating = false) => ({
+    protocolVersion: 1,
+    requestId: randomUUID(),
+    operation,
+    deadlineMs: 1000,
+    mutating,
+    payload,
+  });
+
+  function configuredPlugin(target: TargetRegistrationConfig, responseTools = configTools, responseText = "") {
+    const registry = createTargetRegistry([{
+      name: target.name, url: target.url, manifest: target.manifest ?? { version: configManifest, tools: configTools },
+      deadlineMs: target.deadlineMs, maxRequestBytes: target.maxRequestBytes, maxResponseBytes: target.maxResponseBytes, enabled: true, headers: {},
+    }]);
+    const seenHeaders: Record<string, string>[] = [];
+    const executor = createTargetExecutor({ registry, fetch: (async (_url: string, init: { body: string; headers: Record<string, string> }) => {
+      seenHeaders.push(init.headers);
+      const request = JSON.parse(init.body) as { id?: string; method: string };
+      const reply = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), { headers: { "content-type": "application/json", "mcp-session-id": "configured" } });
+      if (request.method === "initialize") return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "configured", version: "1" } });
+      if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (request.method === "tools/list") return reply({ tools: responseTools });
+      return reply({ content: responseText ? [{ type: "text", text: responseText }] : [] });
+    }) as never });
+    const plugin = startPlugin(ready({ enabled: true, targets: [target] }), [], undefined, true, testDaemonKey, executor, registerCrossDaemon, {}, registry);
+    return { plugin, seenHeaders };
+  }
+
+  it("fails closed through registerCrossDaemon for a disabled registration before target contact", async () => {
+    vi.resetModules();
+    const { plugin, seenHeaders } = configuredPlugin(configTarget());
+    await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
+      .resolves.toMatchObject({ status: "error", error: { code: "unknown-registration" } });
+    expect(seenHeaders).toHaveLength(0);
+  });
+
+  it("keeps header values sealed while the registered production path uses them locally", async () => {
+    vi.resetModules();
+    const { plugin, seenHeaders } = configuredPlugin(configTarget({ enabled: true, headerRefs: { authorization: "example-token" } }));
+    await expect(plugin.call("cross-daemon.target-set-header", { name: "example-target", reference: "example-token", value: "SYNTHETIC_SECRET_CANARY" }))
+      .resolves.toEqual({ stored: true });
+    expect(filesIn(plugin.stateDir)).not.toContain("SYNTHETIC_SECRET_CANARY");
+    await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
+      .resolves.toMatchObject({ status: "ok" });
+    expect(seenHeaders.some((headers) => headers.authorization === "SYNTHETIC_SECRET_CANARY")).toBe(true);
+  });
+
+  it("requires the approved manifest pin through registerCrossDaemon when the target changes", async () => {
+    vi.resetModules();
+    const changedTools = [{ name: "changed", inputSchema: { type: "object" } }];
+    const { plugin } = configuredPlugin(configTarget({ enabled: true }), changedTools);
+    await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
+      .resolves.toMatchObject({ status: "error", error: { code: "manifest-drift" } });
+  });
+
+  it("denies relay-side configuration mutation before changing the sealed store", async () => {
+    vi.resetModules();
+    const { plugin } = configuredPlugin(configTarget());
+    await plugin.settle();
+    const before = filesIn(plugin.stateDir);
+    await expect(plugin.call("cross-daemon.relay", relayRequest("cross-daemon.target-set-header", { name: "example-target", reference: "example-token", value: "SYNTHETIC_SECRET_CANARY" }, true)))
+      .resolves.toMatchObject({ status: "error", error: { code: "unavailable", executionStarted: false } });
+    expect(filesIn(plugin.stateDir)).toBe(before);
+  });
+
+  it("fails then passes tools/list at the production response cap without a partial body", async () => {
+    vi.resetModules();
+    const partialCanary = "partial-canary";
+    const largeTools = [{ name: "echo", description: partialCanary + "-" + "x".repeat(300_000), inputSchema: { type: "object" } }];
+    const largeManifest = targetManifestVersion(largeTools);
+    const failTarget = configTarget({ manifest: { version: largeManifest, tools: largeTools }, enabled: true });
+    const failed = await configuredPlugin(failTarget, largeTools).plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } }));
+    expect(failed).toMatchObject({ status: "error", error: { code: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)", executionStarted: false } });
+    expect(JSON.stringify(failed)).not.toContain(partialCanary);
+
+    const passTarget = configTarget({ manifest: { version: largeManifest, tools: largeTools }, enabled: true, maxResponseBytes: 1 * 1024 * 1024 });
+    const passed = await configuredPlugin(passTarget, largeTools).plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } }));
+    expect(passed).toMatchObject({ status: "ok", payload: { result: { tools: [{ name: "echo" }] } } });
+    expect(JSON.stringify(passed)).toContain(partialCanary);
+  });
+
+  it("fails then passes tools/call after dispatch with the typed hint and no partial body", async () => {
+    vi.resetModules();
+    const partialCanary = "partial-call-canary";
+    const responseText = partialCanary + "-" + "x".repeat(300_000);
+    const failTarget = configTarget({ enabled: true });
+    const failed = await configuredPlugin(failTarget, configTools, responseText).plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true));
+    expect(failed).toMatchObject({ status: "error", error: { code: "outcome-unknown", message: "reply too large: page or filter (keys/limit/includeBody=false)", executionStarted: true } });
+    expect(JSON.stringify(failed)).not.toContain(partialCanary);
+
+    const passTarget = configTarget({ enabled: true, maxResponseBytes: 1 * 1024 * 1024 });
+    const passed = await configuredPlugin(passTarget, configTools, responseText).plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true));
+    expect(passed).toMatchObject({ status: "ok", payload: { result: { content: [{ type: "text", text: responseText }] } } });
+  });
+
+  it("rejects an out-of-range response cap while loading registration settings", () => {
+    vi.resetModules();
+    expect(() => configTarget({ maxResponseBytes: TARGET_REGISTRY_MAX_RESPONSE_BYTES + 1 })).toThrow();
   });
 });
