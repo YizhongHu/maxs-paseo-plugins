@@ -479,7 +479,7 @@ describe("registered relay carrier handler", () => {
   const startRelayPlugin = (relayHandler: RelayCarrierHandler, register = registerCrossDaemon) => startPlugin(on, [], undefined, true, testDaemonKey, undefined, register, {
     daemonVersion: "0.18.2",
     relayHandler,
-  }, register);
+  });
 
   const registerWithPinnedVersions = async (clientSdkVersion: string | null, daemonVersion: string | null) => {
     vi.resetModules();
