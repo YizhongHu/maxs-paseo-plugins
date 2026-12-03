@@ -106,9 +106,9 @@ and may configure up to 4 MiB. Oversize replies use the typed hint
 Replies echo the request ID and use typed errors for malformed, oversize, version mismatch,
 unavailable, timeout, outcome-unknown, handler failures, manifest drift and unknown registrations.
 A timed-out or lost mutating reply is
-`outcome-unknown` with no automatic retry; reconcile with a later read. This is a transport
-primitive only for injection, target registry and bounded MCP forwarding; these features are
-available through the generic carrier described below. Installation/reload remain out of scope.
+`outcome-unknown` with no automatic retry; reconcile with a later read. This layer provides a
+local target registry/executor and bounded MCP forwarding through the generic carrier described
+below. Injection remains future work. Installation/reload remain out of scope.
 
 The real-daemon acceptance check is opt-in so the default suite never starts daemons:
 

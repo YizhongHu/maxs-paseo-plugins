@@ -479,9 +479,41 @@ describe("registered relay carrier handler", () => {
     ...overrides,
   });
 
-  const startRelayPlugin = (relayHandler: RelayCarrierHandler) => startPlugin(on, [], undefined, true, testDaemonKey, undefined, registerCrossDaemon, {
+  const startRelayPlugin = (relayHandler: RelayCarrierHandler, register = registerCrossDaemon) => startPlugin(on, [], undefined, true, testDaemonKey, undefined, register, {
     daemonVersion: "0.18.2",
     relayHandler,
+  });
+
+  const registerWithPinnedVersions = async (clientSdkVersion: string | null, daemonVersion: string | null) => {
+    vi.resetModules();
+    vi.doMock("./relay-carrier.server", async () => {
+      const actual = await vi.importActual<typeof import("./relay-carrier.server")>("./relay-carrier.server");
+      return {
+        ...actual,
+        assertLocalRelayCarrierVersion: () => actual.assertLocalRelayCarrierVersion({ clientSdkVersion, daemonVersion }),
+      };
+    });
+    try {
+      return (await import("./cross-daemon.server")).registerCrossDaemon;
+    } finally {
+      vi.doUnmock("./relay-carrier.server");
+    }
+  };
+
+  it.each([
+    ["mismatched client SDK", "0.18.1", "0.18.2"],
+    ["unknown client SDK", null, "0.18.2"],
+    ["mismatched daemon", "0.18.2", "0.18.1"],
+    ["unknown daemon", "0.18.2", null],
+  ])("fails closed for a registered receiver with a $0 version", async (_label, clientSdkVersion, daemonVersion) => {
+    const register = await registerWithPinnedVersions(clientSdkVersion, daemonVersion);
+    const handler = vi.fn(async () => "unexpected");
+    const plugin = startRelayPlugin(handler, register);
+    await expect(plugin.call("cross-daemon.relay", request())).resolves.toMatchObject({
+      status: "error",
+      error: { code: "version-mismatch" },
+    });
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it("returns a typed malformed error through the registered RPC handler", async () => {
@@ -555,36 +587,58 @@ describe("registered relay carrier handler", () => {
     }
   });
 
-  it("returns outcome-unknown through the real carrier wrapper without retrying a mutation", async () => {
+  it("returns outcome-unknown after a stalled connect without retrying a mutation", async () => {
+    vi.useFakeTimers();
     let handlerCalls = 0;
     let wrapperCalls = 0;
+    let resolveHandlerStarted!: () => void;
+    let resolveHandlerFinished!: () => void;
+    const handlerStarted = new Promise<void>((resolve) => {
+      resolveHandlerStarted = resolve;
+    });
+    const handlerFinished = new Promise<void>((resolve) => {
+      resolveHandlerFinished = resolve;
+    });
     const receiver = startRelayPlugin(async () => {
       handlerCalls += 1;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      resolveHandlerStarted();
+      await handlerFinished;
       return "late";
     });
     const clientFactory: RelayCarrierClientFactory = {
       create: () => ({
-        connect: async () => {},
+        connect: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        },
         close: async () => {},
         getLastServerInfoMessage: () => ({ version: "0.18.2" }),
         invokePluginRpc: async (_pluginId, _method, input) => {
           wrapperCalls += 1;
-          return receiver.call("cross-daemon.relay", input);
+          return receiver.call("cross-daemon.relay", { ...(input as Record<string, unknown>), deadlineMs: 50 });
         },
       }),
     };
     const carrier = createRelayCarrier({
       clientSdkVersion: "0.18.2",
       daemonVersion: "0.18.2",
-      timeoutMs: 100,
+      timeoutMs: 300,
       clientFactory,
       log: () => {},
     });
-    await expect(carrier.call(relayPeer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true }))
-      .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "outcome-unknown" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect({ handlerCalls, wrapperCalls }).toEqual({ handlerCalls: 1, wrapperCalls: 1 });
+    try {
+      const call = carrier.call(relayPeer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true });
+      const outcome = expect(call).rejects.toMatchObject({ code: "outcome-unknown" });
+      await vi.advanceTimersByTimeAsync(150);
+      await handlerStarted;
+      await vi.advanceTimersByTimeAsync(50);
+      await outcome;
+      expect({ handlerCalls, wrapperCalls }).toEqual({ handlerCalls: 1, wrapperCalls: 1 });
+      resolveHandlerFinished();
+      await handlerFinished;
+    } finally {
+      resolveHandlerFinished();
+      vi.useRealTimers();
+    }
   });
 });
 
