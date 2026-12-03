@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../shared/cross-daemon.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
 import { makeTempDir } from "./temp-dir.test-support";
+import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type TargetExecutor } from "./target-registry.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -24,7 +25,7 @@ const on = ready({ enabled: true });
 const off = ready({ enabled: false }, "r2");
 const invalid: State = { status: "invalid", revision: "r3", error: "schema version 9 is newer" };
 
-function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Promise<string>, relayEnabled = true, daemonSecretKey: Uint8Array = testDaemonKey) {
+function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Promise<string>, relayEnabled = true, daemonSecretKey: Uint8Array = testDaemonKey, targetExecutor?: TargetExecutor, register = registerCrossDaemon) {
   const stateDir = join(makeTempDir("cd-"), "cross-daemon");
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(stateDir, "peers.json"), JSON.stringify(stored));
@@ -48,7 +49,7 @@ function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Pro
     before: (name: string, hook: (input: { request: unknown }) => unknown) => hooks.set(name, hook),
   } as unknown as PluginServerContext;
   const reachedPeers: Peer[] = [];
-  const dispose = registerCrossDaemon(server, { readOwnPeer: async (relayOn: boolean) => (relayOn ? tower : null), stateDir: stateDirOverride ?? Promise.resolve(stateDir),
+  const dispose = register(server, { readOwnPeer: async (relayOn: boolean) => (relayOn ? tower : null), stateDir: stateDirOverride ?? Promise.resolve(stateDir),
     daemonSecretKey: Promise.resolve(daemonSecretKey),
     cli: {
       run: async (peer: Peer) => {
@@ -57,7 +58,8 @@ function startPlugin(initial: State, stored: Peer[] = [], stateDirOverride?: Pro
       },
       runLocal: async () => "[]",
     },
-    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower" }),
+    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: "0.18.2" }),
+    ...(targetExecutor ? { targetExecutor } : {}),
   });
   stops.push(async () => {
     await dispose().catch(() => {});
@@ -470,5 +472,75 @@ describe("agent tools", () => {
     const plugin = startPlugin(off, [], Promise.reject(new Error("disk full")));
     const request = { config: { provider: "claude", cwd: "/repo" } };
     await expect(plugin.createAgent(request.config)).resolves.toEqual(request);
+  });
+});
+
+describe("registered relay target dispatch", () => {
+  it("maps a cold-start target deadline abort through the fresh registered RPC handler", async () => {
+    vi.resetModules();
+    const [{ registerCrossDaemon: freshRegister }, freshTarget] = await Promise.all([
+      import("./cross-daemon.server"),
+      import("./target-registry.server"),
+    ]);
+    const tools = [{ name: "echo", inputSchema: { type: "object" } }];
+    const registry = freshTarget.createTargetRegistry([{
+      name: "local", url: "http://127.0.0.1:43123/mcp", manifest: { version: freshTarget.targetManifestVersion(tools), tools },
+      deadlineMs: 200, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {},
+    }]);
+    const executor = freshTarget.createTargetExecutor({ registry, fetch: (async (_url: string, init: { body: string; signal: AbortSignal }) => {
+      const request = JSON.parse(init.body) as { id?: string; method: string };
+      if (request.method === "initialize") {
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+            protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "cold", version: "1" },
+          } }), { headers: { "content-type": "application/json" } })), 1000);
+          init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+        });
+      }
+      return new Response(null, { status: 202 });
+    }) as never });
+    const plugin = startPlugin(on, [], undefined, true, testDaemonKey, executor, freshRegister);
+    const reply = await plugin.call("cross-daemon.relay", {
+      protocolVersion: 1, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 250, mutating: true,
+      payload: { kind: "tools/call", request: { target: "local", name: "echo", arguments: {} } },
+    });
+    expect(reply).toMatchObject({ status: "error", error: { code: "timeout" } });
+  });
+
+  it("passes the registered RPC handler deadline context through to the target executor", async () => {
+    const tools = [{ name: "echo", inputSchema: { type: "object" } }];
+    const registry = createTargetRegistry([{
+      name: "local", url: "http://127.0.0.1:43123/mcp", manifest: { version: targetManifestVersion(tools), tools },
+      deadlineMs: 500, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {},
+    }]);
+    let writes = 0;
+    const executor = createTargetExecutor({ registry, fetch: (async (_url: string, init: { body: string; signal: AbortSignal }) => {
+      const request = JSON.parse(init.body) as { id?: string; method: string };
+      const reply = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), { headers: { "content-type": "application/json", "mcp-session-id": "registered" } });
+      if (request.method === "initialize") return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "registered", version: "1" } });
+      if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (request.method === "tools/list") {
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(reply({ tools })), 60);
+          init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+        });
+      }
+      writes += 1;
+      return reply({ content: [] });
+    }) as never });
+    let receivedContext: { deadlineAt: number; signal: AbortSignal } | undefined;
+    const targetExecutor: TargetExecutor = {
+      discover: executor.discover,
+      execute: (request, context) => { receivedContext = context; return executor.execute(request, context); },
+    };
+    const plugin = startPlugin(on, [], undefined, true, testDaemonKey, targetExecutor);
+    const reply = await plugin.call("cross-daemon.relay", {
+      protocolVersion: 1, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 20, mutating: true,
+      payload: { kind: "tools/call", request: { target: "local", name: "echo", arguments: {} } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(reply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+    expect(receivedContext?.signal).toBeDefined();
+    expect(writes).toBe(0);
   });
 });

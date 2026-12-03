@@ -4,6 +4,12 @@ import { registerCrossDaemon } from "./server/cross-daemon.server";
 import { createPaseoCli } from "./server/paseo-cli.server";
 import { readDaemonSecretKey } from "./server/daemon-secret-key.server";
 import { loadPaseoDaemon, resolvePaseoCli } from "./server/paseo-daemon.server";
+import { createTargetExecutor, createTargetRegistry, installTestTargetsFromEnvironment } from "./server/target-registry.server";
+
+// Registrations and credentials stay process-local and never enter a relay envelope.
+export const laptopTargetRegistry = createTargetRegistry();
+installTestTargetsFromEnvironment(laptopTargetRegistry);
+const laptopTargetExecutor = createTargetExecutor({ registry: laptopTargetRegistry });
 
 export default function contribute(server: PluginServerContext) {
   const daemon = loadPaseoDaemon();
@@ -26,5 +32,6 @@ export default function contribute(server: PluginServerContext) {
           return { operation: request.operation, payload: request.payload, mutating: request.mutating, serverId: identity.serverId };
         }
       : undefined,
+    targetExecutor: laptopTargetExecutor,
   });
 }

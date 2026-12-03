@@ -1,20 +1,29 @@
 import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
+import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { z } from "zod";
 import { DaemonClient, type DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
 import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import type { Peer } from "../shared/cross-daemon.shared";
+import { targetManifestVersion } from "./target-registry.server";
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.PASEO_REAL_DAEMON === "1";
 const homes: string[] = [];
 const daemons: ChildProcess[] = [];
+const targetServers: Array<{ close(): Promise<void> }> = [];
 const testRequire = createRequire(import.meta.url);
 type NodeWebSocket = new (url: string, protocols?: string | string[], options?: { headers?: Record<string, string> }) => ReturnType<WebSocketFactory>;
 const webSocketFactory: WebSocketFactory = (url, options) => {
@@ -56,8 +65,9 @@ async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean, 
   throw new Error(`timed out waiting for ${label}: ${String(last)}`);
 }
 
-async function startDaemon(home: string, port: number): Promise<void> {
-  const env: NodeJS.ProcessEnv = { ...process.env, PASEO_CROSS_DAEMON_TEST_ECHO: "1" };
+async function startDaemon(home: string, port: number, extraEnv: NodeJS.ProcessEnv = {}): Promise<void> {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv, PASEO_CROSS_DAEMON_TEST_ECHO: "1" };
+  if (extraEnv.PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG) env.PASEO_CROSS_DAEMON_TEST_TARGETS = "1";
   delete env.VITEST;
   delete env.VITEST_WORKER_ID;
   delete env.PASEO_CLI;
@@ -77,9 +87,98 @@ async function startDaemon(home: string, port: number): Promise<void> {
   );
 }
 
+async function readBody(request: IncomingMessage): Promise<unknown> {
+  let body = "";
+  for await (const chunk of request) body += String(chunk);
+  return body ? JSON.parse(body) : undefined;
+}
+
+type SlowCallObservation = { value: string; started: boolean; aborted: boolean; committed: boolean };
+type ActiveToolCall = { aborted: boolean; observation?: SlowCallObservation };
+type McpSession = { transport: StreamableHTTPServerTransport; server: McpServer; activeCall?: ActiveToolCall };
+
+async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; close(): Promise<void> }> {
+  const tools = [{ name: toolName, description: `${toolName} test tool`, inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
+  let authorized = false;
+  let slowAborted = false;
+  let slowCommits = 0;
+  const slowCalls: SlowCallObservation[] = [];
+  const sessions = new Map<string, McpSession>();
+  const httpServer = createHttpServer(async (request, response) => {
+    try {
+      if (request.url !== "/mcp" || request.method !== "POST") { response.writeHead(404).end(); return; }
+      if (authorization && request.headers.authorization !== authorization) { response.writeHead(401).end(); return; }
+      if (authorization) authorized = true;
+      const body = await readBody(request);
+      const sessionId = typeof request.headers["mcp-session-id"] === "string" ? request.headers["mcp-session-id"] : undefined;
+      let session = sessionId ? sessions.get(sessionId) : undefined;
+      if (!session) {
+        if (typeof body !== "object" || body === null || (body as { method?: string }).method !== "initialize") { response.writeHead(400).end(); return; }
+        const server = new McpServer({ name: toolName, version: "1.0.0" });
+        let entry: McpSession;
+        server.registerTool(toolName, { description: `${toolName} test tool`, inputSchema: { value: z.string() } }, async ({ value }) => {
+          const activeCall = entry.activeCall;
+          if (activeCall && (value === "slow" || value === "slow-control")) {
+            const observation: SlowCallObservation = { value, started: true, aborted: false, committed: false };
+            activeCall.observation = observation;
+            slowCalls.push(observation);
+            const delay = value === "slow-control" ? options.controlSlowMs : options.slowMs;
+            await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
+            if (activeCall.aborted) {
+              observation.aborted = true;
+              slowAborted = true;
+              return { isError: true, content: [{ type: "text", text: "slow request aborted" }] };
+            }
+            observation.committed = true;
+            slowCommits += 1;
+          }
+          return { content: [{ type: "text", text: `${resultText}:${value}` }] };
+        });
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => { sessions.set(id, entry); } });
+        entry = { transport, server };
+        await server.connect(transport);
+        session = entry;
+      }
+      const method = typeof body === "object" && body !== null && typeof (body as { method?: unknown }).method === "string"
+        ? (body as { method: string }).method
+        : undefined;
+      const activeCall = method === "tools/call" ? { aborted: false } : undefined;
+      if (activeCall) {
+        session.activeCall = activeCall;
+        request.once("aborted", () => { activeCall.aborted = true; });
+        response.once("close", () => { if (!response.writableFinished) activeCall.aborted = true; });
+      }
+      try {
+        await session.transport.handleRequest(request, response, body);
+      } finally {
+        if (activeCall && session.activeCall === activeCall) delete session.activeCall;
+      }
+    } catch {
+      if (!response.headersSent) response.writeHead(500).end();
+    }
+  });
+  await new Promise<void>((resolvePromise) => httpServer.listen(0, "127.0.0.1", resolvePromise));
+  const address = httpServer.address();
+  if (!address || typeof address === "string") throw new Error("MCP target did not bind an ephemeral port");
+  const close = async () => {
+    await Promise.all([...sessions.values()].map(({ transport }) => transport.close().catch(() => {})));
+    await new Promise<void>((resolvePromise) => httpServer.close(() => resolvePromise()));
+  };
+  targetServers.push({ close });
+  const url = `http://127.0.0.1:${address.port}/mcp`;
+  const probeTransport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: authorization ? { authorization } : {} } });
+  const probe = new Client({ name: "target-probe", version: "1.0.0" });
+  await probe.connect(probeTransport);
+  const discovered = (await probe.listTools()).tools;
+  await probeTransport.close();
+  authorized = false;
+  const manifest = targetManifestVersion(discovered);
+  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), close };
+}
+
 async function installCrossDaemon(home: string): Promise<void> {
   const source = resolve(import.meta.dirname, "..");
-  await paseo(["plugin", "install", source, "--home", home, "--json"], 60_000);
+  await paseo(["plugin", "install", source, "--home", home, "--json"], 120_000);
   await waitFor(
     async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", home, "--json"])) as Array<{ status?: string }>,
     (plugins) => plugins[0]?.status === "running",
@@ -118,6 +217,7 @@ afterEach(async () => {
   for (const child of children) child.kill("SIGTERM");
   await new Promise((resolvePromise) => setTimeout(resolvePromise, 1_000));
   for (const child of children) child.kill("SIGKILL");
+  for (const target of targetServers.splice(0)) await target.close().catch(() => {});
   for (const home of homes.splice(0)) {
     await paseo(["daemon", "stop", "--home", home], 10_000).catch(() => {});
     await rm(home, { recursive: true, force: true });
@@ -151,4 +251,69 @@ describe("real isolated-daemon relay carrier", () => {
     expect(resultBA).toEqual({ operation: "echo", payload: { direction: "B-to-A", value: "real-daemon" }, mutating: false, serverId: a.serverId });
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
   }, 120_000);
+
+  it.skipIf(!enabled)("forwards two real Streamable HTTP MCP targets through A -> B -> A", async () => {
+    const alpha = await startMcpTarget("alpha_echo", "ALPHA", undefined, { slowMs: 3_000, controlSlowMs: 100 });
+    const beta = await startMcpTarget("beta_echo", "BETA", "SYNTHETIC_BETA_AUTH_CANARY");
+    const targetConfig = JSON.stringify({
+      "test-alpha": { url: alpha.url, manifest: { version: alpha.manifest, tools: alpha.tools }, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: {} },
+      "test-beta": { url: beta.url, manifest: { version: beta.manifest, tools: beta.tools }, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: { authorization: "SYNTHETIC_BETA_AUTH_CANARY" } },
+    });
+    const homeA = await mkdtemp(`${tmpdir()}/paseo-target-a-`);
+    const homeB = await mkdtemp(`${tmpdir()}/paseo-target-b-`);
+    homes.push(homeA, homeB);
+    await configure(homeA, 17693);
+    await configure(homeB, 17694);
+    await startDaemon(homeA, 17693, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeA);
+    await startDaemon(homeB, 17694, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeB);
+    const a = await pairing(homeA);
+    const b = await pairing(homeB);
+    const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+    const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta", name?: string, value = "through-carrier") => ({
+      peer,
+      request: kind === "tools/list"
+        ? { kind, request: { target, expectedManifest: target === "test-alpha" ? alpha.manifest : beta.manifest } }
+        : { kind, request: { target, name: name!, arguments: { value } } },
+    });
+    const alphaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-alpha"));
+    const betaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-beta"));
+    const alphaCall = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo"));
+    const betaCall = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-beta", "beta_echo"));
+    expect(alphaList).toEqual({ manifest: alpha.manifest, result: { tools: alpha.tools } });
+    expect(betaList).toEqual({ manifest: beta.manifest, result: { tools: beta.tools } });
+    expect(alphaCall).toEqual({ manifest: alpha.manifest, result: { content: [{ type: "text", text: "ALPHA:through-carrier" }] } });
+    expect(betaCall).toEqual({ manifest: beta.manifest, result: { content: [{ type: "text", text: "BETA:through-carrier" }] } });
+    expect(beta.wasAuthorized()).toBe(true);
+    const slowOutcome = await (async () => {
+      try {
+        return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow"))) };
+      } catch (error) {
+        return { ok: false, text: `${String(error)} ${JSON.stringify(error)}` };
+      }
+    })();
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_200));
+    expect(slowOutcome.ok).toBe(false);
+    expect(slowOutcome.text).toContain("mutation outcome is unknown");
+    const cancelledCall = alpha.slowCalls().find((call) => call.value === "slow");
+    expect(cancelledCall).toEqual({ value: "slow", started: true, aborted: true, committed: false });
+
+    const controlOutcome = await (async () => {
+      try {
+        return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow-control"))) };
+      } catch (error) {
+        return { ok: false, text: `${String(error)} ${JSON.stringify(error)}` };
+      }
+    })();
+    expect(controlOutcome).toMatchObject({ ok: true });
+    const controlCall = alpha.slowCalls().find((call) => call.value === "slow-control");
+    expect(controlCall).toEqual({ value: "slow-control", started: true, aborted: false, committed: true });
+    if (!cancelledCall || !controlCall) throw new Error("slow target observations were not recorded");
+    expect(alpha.slowCommits()).toBe(1);
+    console.log(`REAL_DAEMON_TARGET_SLOW_SUMMARY PASS cancelled=outcome-unknown aborted=${cancelledCall.aborted} commits=${Number(cancelledCall.committed)} control=completed aborted=${controlCall.aborted} commits=${Number(controlCall.committed)}; exitCode=0`);
+    console.log(`REAL_DAEMON_TARGET_SUMMARY PASS A(${a.serverId})->B(${b.serverId}) alpha+beta tools/list+tools/call; exitCode=0`);
+  }, 180_000);
 });

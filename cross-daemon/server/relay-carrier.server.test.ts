@@ -13,7 +13,7 @@ import {
   type RelayCarrierClient,
   type RelayCarrierClientFactory,
 } from "./relay-carrier.server";
-import { RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 
 vi.mock("@getpaseo/client/internal/daemon-client", () => {
   throw Object.assign(new Error("Cannot find module '@getpaseo/client/internal/daemon-client'"), { code: "MODULE_NOT_FOUND" });
@@ -42,6 +42,39 @@ async function expectCarrierError(promise: Promise<unknown>, code: RelayCarrierE
 }
 
 describe("relay carrier", () => {
+  it("clamps caller deadlines, rejects receiver overflow, and emits no timer overflow warning", async () => {
+    let sentDeadline = 0;
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", timeoutMs: 4_294_967_296,
+      clientFactory: { create: () => ({
+        connect: async () => { await new Promise((resolve) => setTimeout(resolve, 10)); },
+        close: async () => {},
+        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        invokePluginRpc: async (_plugin, _method, input) => {
+          sentDeadline = (input as { deadlineMs: number }).deadlineMs;
+          return handleRelayCarrierRequest(input, () => "ok");
+        },
+      }) }, log: () => {},
+    });
+    const warnings: string[] = [];
+    const listener = (warning: Error) => warnings.push(warning.name + ":" + warning.message);
+    process.on("warning", listener);
+    try {
+      await expect(carrier.call(peer, "read", null, { deadlineAt: Date.now() + 4_294_967_296, mutating: false })).resolves.toBe("ok");
+      const rejected = await handleRelayCarrierRequest({
+        protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(),
+        operation: "read", deadlineMs: RELAY_CARRIER_MAX_DEADLINE_MS + 1, mutating: false, payload: null,
+      }, () => "must not run");
+      expect(rejected).toMatchObject({ status: "error", error: { code: "malformed" } });
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", listener);
+    }
+    expect(sentDeadline).toBeGreaterThan(RELAY_CARRIER_MAX_DEADLINE_MS - 100);
+    expect(sentDeadline).toBeLessThanOrEqual(RELAY_CARRIER_MAX_DEADLINE_MS);
+    expect(warnings.filter((warning) => warning.includes("TimeoutOverflowWarning"))).toEqual([]);
+  });
+
   it("round-trips a fake echo payload through two isolated peer handlers", async () => {
     const receiver = (input: unknown) => handleRelayCarrierRequest(input, async (request) => ({
       received: request.payload,

@@ -11,6 +11,7 @@ import {
   RELAY_CARRIER_DAEMON_VERSION,
   RELAY_CARRIER_MAX_REQUEST_BYTES,
   RELAY_CARRIER_MAX_RESPONSE_BYTES,
+  RELAY_CARRIER_MAX_DEADLINE_MS,
   RELAY_CARRIER_PROTOCOL_VERSION,
   relayCarrierReplySchema,
   relayCarrierRequestSchema,
@@ -26,7 +27,9 @@ export type RelayCarrierErrorCode =
   | "unavailable"
   | "timeout"
   | "outcome-unknown"
-  | "handler-error";
+  | "handler-error"
+  | "manifest-drift"
+  | "unknown-registration";
 
 export class RelayCarrierError extends Error {
   constructor(
@@ -125,7 +128,12 @@ export interface RelayCarrierCallOptions {
 }
 
 export interface RelayCarrierHandler {
-  (request: RelayCarrierRequest): Promise<unknown> | unknown;
+  (request: RelayCarrierRequest, context?: RelayCarrierHandlerContext): Promise<unknown> | unknown;
+}
+
+export interface RelayCarrierHandlerContext {
+  deadlineAt: number;
+  signal: AbortSignal;
 }
 
 function wireBytes(value: unknown): number {
@@ -158,6 +166,8 @@ const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
   timeout: "relay carrier deadline expired",
   "outcome-unknown": "mutation outcome is unknown; reconcile before retrying",
   "handler-error": "relay carrier handler failed",
+  "manifest-drift": "target manifest changed; rediscover before calling",
+  "unknown-registration": "target registration is unknown or disabled",
 };
 
 function safeMessage(code: RelayCarrierErrorCode): string {
@@ -202,11 +212,19 @@ export async function handleRelayCarrierRequest(
   const handlerStartedAt = Date.now();
   const handlerBudget = Math.max(0, request.deadlineMs - Math.max(0, handlerStartedAt - now));
   if (handlerBudget <= 0) return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired");
+  const handlerController = new AbortController();
+  const handlerContext: RelayCarrierHandlerContext = {
+    deadlineAt: handlerStartedAt + handlerBudget,
+    signal: handlerController.signal,
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const handlerPromise = Promise.resolve().then(() => handler(request));
+    const handlerPromise = Promise.resolve().then(() => handler(request, handlerContext));
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new RelayCarrierError("timeout", "relay carrier request deadline expired")), handlerBudget);
+      timer = setTimeout(() => {
+        handlerController.abort();
+        reject(new RelayCarrierError("timeout", "relay carrier request deadline expired", request.requestId, undefined, true));
+      }, handlerBudget);
     });
     const payload = await Promise.race([handlerPromise, timeout]);
     const reply = { status: "ok", protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: request.requestId, payload } as const;
@@ -217,10 +235,11 @@ export async function handleRelayCarrierRequest(
     }
     return parsedReply;
   } catch (error) {
-    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, true);
+    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? true);
     return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", true);
   } finally {
     if (timer) clearTimeout(timer);
+    handlerController.abort();
   }
 }
 
@@ -281,7 +300,7 @@ export function assertLocalRelayCarrierVersion(options: Pick<RelayCarrierOptions
 
 export function createRelayCarrier(options: RelayCarrierOptions = {}) {
   const clientFactory = options.clientFactory ?? defaultClientFactory;
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const timeoutMs = Math.min(Math.max(0, options.timeoutMs ?? 30_000), RELAY_CARRIER_MAX_DEADLINE_MS);
   const peerPluginId = options.peerPluginId ?? "cross-daemon";
   const log = options.log ?? ((message) => console.error(`cross-daemon: ${message}`));
 
@@ -339,7 +358,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
           requestId,
           operation,
-          deadlineMs: dispatchBudget,
+          deadlineMs: Math.min(dispatchBudget, RELAY_CARRIER_MAX_DEADLINE_MS),
           mutating: callOptions.mutating,
           payload,
         };
