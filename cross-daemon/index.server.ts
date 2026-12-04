@@ -17,5 +17,14 @@ export default function contribute(server: PluginServerContext) {
       runLocal: async (args, options) => createPaseoCli(resolvePaseoCli((await daemon).home)).runLocal(args, options),
     },
     ownDaemon: async () => (await daemon).readOwnIdentity(),
+    // Used only by the opt-in laptop integration harness. It gives the real
+    // daemon/plugin path a deterministic echo target without adding a product
+    // target registry or forwarding arbitrary plugin calls.
+    relayHandler: process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1"
+      ? async (request) => {
+          const identity = await (await daemon).readOwnIdentity();
+          return { operation: request.operation, payload: request.payload, mutating: request.mutating, serverId: identity.serverId };
+        }
+      : undefined,
   });
 }

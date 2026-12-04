@@ -8,6 +8,7 @@ import type { PaseoCli } from "./paseo-cli.server";
 export interface DaemonIdentity {
   name: string;
   serverId: string;
+  version?: string;
 }
 
 interface ToolDependencies {

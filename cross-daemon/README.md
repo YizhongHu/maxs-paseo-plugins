@@ -1,7 +1,7 @@
 # Cross-daemon
 
 A [Paseo](https://paseo.sh) plugin that lets agents on different Paseo daemons list, message, start
-and archive each other. Requires **Paseo 0.9.2 or newer**, installed on every daemon that takes part.
+and archive each other. Requires **Paseo 0.18.2 or newer**, installed on every daemon that takes part.
 
 ## Switching a daemon on
 
@@ -71,6 +71,62 @@ Each daemon gives its own relay pairing link, the same as `paseo pair`, only whi
 on, and only to the daemons it lets reach it. A pairing link grants full control of that daemon. Peers are stored owner-only in
 `$PASEO_HOME/plugin-data/cross-daemon/`, which keeps other users out but not the daemon's own
 agents: they run as the same user. The cross-daemon tools never print a link.
+
+## Interim relay carrier
+
+The package contains an interim plugin-RPC carrier for a future caller that supplies a handler. It uses the unsupported
+internal `DaemonClient.invokePluginRpc` API, pinned, from
+`@getpaseo/client/internal/daemon-client`; it is deliberately isolated to
+`server/relay-carrier.server.ts` and is not exposed through the public `PaseoApi` host client. A
+pairing link and relay password are the transport gate. The receiver cannot see the caller daemon,
+so a per-peer allowlist cannot be enforced at the receiver; callers must retain the existing
+cross-daemon access policy as their local gate.
+
+The interim carrier is pinned to `@getpaseo/client` **0.18.2** and Paseo daemon/app **0.18.2**.
+The runtime SDK is resolved from the host daemon's packages using the same resolution as
+`importFromDaemon`; the real-daemon run loaded it from the host's Paseo 0.18.2 package. Both the
+local SDK package and the peer daemon are checked before a call; unknown or mismatched versions log and
+fail with a typed `version-mismatch` error. The exact pin is recorded in `package-lock.json`,
+with npm integrity `sha512-MwEQta0SUlbd3ejeWPYkI+TLdugF/7XGaIlKvCIbtj/SUdb1dlTw21iGxzJgf0HaAqXbl7zedIO6kjlWgoDe0A==`,
+and the published typing evidence is
+`node_modules/@getpaseo/client/dist/daemon-client-core.d.ts`, SHA-256
+`d2745d082b4f17075b5ff3cc4449e23755f260c6c060985488b2c66387896072`, which declares
+`invokePluginRpc(pluginId, method, input): Promise<unknown>`.
+
+The plugin's `@getpaseo/plugin` and `@getpaseo/protocol` devDependencies remain at 0.9.2 because
+the carrier's only runtime dependency is the host daemon's 0.18.2 client adapter; the 0.9.2
+packages provide the existing plugin/protocol typings and are not used to resolve the host client.
+No existing test or typing relies on mixing those packages with the carrier's client pin.
+
+Each request carries protocol version, UUID request ID, operation, a relative deadline budget,
+mutating flag and payload. Requests and responses are capped at 256 KiB; responses are checked before the
+reply is forwarded.
+Replies echo the request ID and use typed errors for malformed, oversize, version mismatch,
+unavailable, timeout, outcome-unknown and handler failures. A timed-out or lost mutating reply is
+`outcome-unknown` with no automatic retry; reconcile with a later read. This is a transport
+primitive only: target registry, MCP forwarding, injection, remote service integrations and
+installation/reload are out of scope.
+
+The real-daemon acceptance check is opt-in so the default suite never starts daemons:
+
+```bash
+npm run test:real-daemon
+```
+
+It creates two temporary homes, configures ports 17691 and 17692, installs this local source into
+those homes (never a shared plugin directory), enables two test-only hooks, and pairs the homes through
+their relay offers. The test client invokes A's installed trigger RPC; A's plugin discovers its
+own host version and calls B through the carrier, B's echo returns B's server ID, and the test
+then repeats from B to A. This is the daemon-plugin A→B→A path, with the test client only invoking
+the narrow trigger RPC. Both daemons are then stopped and both homes, including their logs, are
+removed; no logs are retained under `/tmp`.
+
+The hooks are off by default and are enabled only with `PASEO_CROSS_DAEMON_TEST_ECHO=1` in the
+isolated test daemons: the `cross-daemon.test-relay-trigger` RPC accepts the one paired test peer
+and an echo payload, then starts one fixed non-mutating `echo` carrier call from the installed
+plugin. The `cross-daemon` `cross-daemon.relay` handler returns the local server ID with the echo
+payload. The trigger does not accept an operation or mutating flag and rejects a second/different
+peer. They are not product forwarding or a target registry.
 
 ## Passwords
 
