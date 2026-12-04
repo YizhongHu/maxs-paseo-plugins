@@ -26,7 +26,7 @@ import { readDaemonSecretKey } from "./daemon-secret-key.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
 import { targetManifestVersion } from "./target-registry.server";
 import { remoteTargetKey } from "./remote-target-manifests.server";
-import { waitForToolProxyReady } from "./tool-proxy.server";
+import { targetProxyFileName, waitForToolProxyReady } from "./tool-proxy.server";
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.PASEO_REAL_DAEMON === "1";
@@ -492,7 +492,7 @@ describe("real isolated-daemon relay carrier", () => {
     await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
     const createdAgent = await createRealAgent(a, homeA);
     expect(createdAgent.id).toEqual(expect.any(String));
-    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", `target-proxy-${remoteTargetKey(peer.serverId, "test-alpha")}.cjs`);
+    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
     await waitForToolProxyReady(proxyPath);
     const injected = await runInjectedProxy({ command: process.execPath, args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "alpha_echo");
     expect(injected.tools).toEqual(alpha.tools);

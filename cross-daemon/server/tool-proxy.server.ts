@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OWNER_ONLY_DIR } from "./private-json.server";
 import type { ToolDefinition } from "./tools.server";
 
 const PROXY_FILE = "tool-proxy.cjs";
+
+export function targetProxyFileName(structuredKey: string): string {
+  const digest = createHash("sha256").update(structuredKey, "utf8").digest("hex").slice(0, 32);
+  return `target-proxy-${digest}.cjs`;
+}
 
 export function isToolProxyReady(proxyPath: string): boolean {
   try {
@@ -206,8 +212,7 @@ export function installTargetProxy(
   stateDir: string,
   settings: { socketPath: string; target: string; tools: readonly unknown[]; expectedManifest?: string },
 ): string {
-  const safeName = settings.target.replace(/[^A-Za-z0-9._-]/g, "_");
-  const proxyPath = join(stateDir, `target-proxy-${safeName}.cjs`);
+  const proxyPath = join(stateDir, targetProxyFileName(settings.target));
   const source = `(${toolProxyMain.toString()})(${JSON.stringify({ ...settings, tools: [...settings.tools] })});\n`;
   try {
     if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source && isToolProxyReady(proxyPath)) return proxyPath;

@@ -19,6 +19,7 @@ import { writePrivateJson } from "./private-json.server";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
 import { REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
+import { targetProxyFileName } from "./tool-proxy.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -875,13 +876,13 @@ describe("registered target configuration through the production RPC entrypoint"
       const config = created.config;
       expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
       const key = remoteTargetKey("tower", "example-target");
-      expect(config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(`target-proxy-${key}.cjs`);
+      expect(config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(targetProxyFileName(key));
     }
     const unsupported = await plugin.createAgent({ provider: "unsupported-provider", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     expect(unsupported.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
     const lookalike = await plugin.createAgent({ provider: "codex-imaginary", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     expect(lookalike.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
-    const proxySource = readFileSync(join(plugin.stateDir, `target-proxy-${remoteTargetKey("tower", "example-target")}.cjs`), "utf8");
+    const proxySource = readFileSync(join(plugin.stateDir, targetProxyFileName(remoteTargetKey("tower", "example-target"))), "utf8");
     expect(proxySource).toContain('"name":"lookup"');
     expect(proxySource).toContain('"inputSchema"');
     expect(proxySource).toContain(`"expectedManifest":"${manifest}"`);

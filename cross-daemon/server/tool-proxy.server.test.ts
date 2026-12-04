@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeTempDir } from "./temp-dir.test-support";
-import { installTargetProxy, installToolProxy } from "./tool-proxy.server";
+import { installTargetProxy, installToolProxy, targetProxyFileName } from "./tool-proxy.server";
+import { remoteTargetKey } from "./remote-target-manifests.server";
 import { serveTools } from "./tool-socket.server";
 import type { Tools } from "./tools.server";
 
@@ -100,6 +102,15 @@ describe("tool proxy started by an agent", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]).toMatchObject({ kind: "tools/list", request: { target: "approved", expectedManifest: "0".repeat(64) } });
     expect(calls[1]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" }, expectedManifest: "0".repeat(64) } });
+  });
+
+  it("uses a bounded filename for the longest valid structured target key", () => {
+    const dir = makeTempDir("cd-long-target-");
+    const key = remoteTargetKey("p".repeat(110), "t".repeat(70));
+    const proxyPath = installTargetProxy(dir, { socketPath: join(dir, "tools.sock"), target: key, tools: [] });
+    expect(proxyPath.endsWith(targetProxyFileName(key))).toBe(true);
+    expect(proxyPath.split("/").pop()).toHaveLength("target-proxy-".length + 32 + ".cjs".length);
+    expect(existsSync(proxyPath)).toBe(true);
   });
 
   it("answers a line that is not JSON with a parse error instead of dying", async () => {
