@@ -143,12 +143,13 @@ type SlowCallObservation = { value: string; started: boolean; aborted: boolean; 
 type ActiveToolCall = { aborted: boolean; observation?: SlowCallObservation };
 type McpSession = { transport: StreamableHTTPServerTransport; server: McpServer; activeCall?: ActiveToolCall };
 
-async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; close(): Promise<void> }> {
+async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; delayNextToolsList(delayMs: number): void; close(): Promise<void> }> {
   const tools = [{ name: toolName, description: `${toolName} test tool`, inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
   let authorized = false;
   let contacted = false;
   let slowAborted = false;
   let slowCommits = 0;
+  let nextToolsListDelayMs = 0;
   const slowCalls: SlowCallObservation[] = [];
   const sessions = new Map<string, McpSession>();
   const httpServer = createHttpServer(async (request, response) => {
@@ -190,6 +191,11 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
       const method = typeof body === "object" && body !== null && typeof (body as { method?: unknown }).method === "string"
         ? (body as { method: string }).method
         : undefined;
+      if (method === "tools/list" && nextToolsListDelayMs > 0) {
+        const delay = nextToolsListDelayMs;
+        nextToolsListDelayMs = 0;
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
+      }
       const activeCall = method === "tools/call" ? { aborted: false } : undefined;
       if (activeCall) {
         session.activeCall = activeCall;
@@ -222,7 +228,7 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   authorized = false;
   contacted = false;
   const manifest = targetManifestVersion(discovered);
-  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), close };
+  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), delayNextToolsList: (delayMs) => { nextToolsListDelayMs = delayMs; }, close };
 }
 
 async function installCrossDaemon(home: string): Promise<void> {
@@ -469,6 +475,7 @@ describe("real isolated-daemon relay carrier", () => {
 
   it.skipIf(!enabled)("injects a remote target through the production agent launch path", async () => {
     const alpha = await startMcpTarget("alpha_echo", "ALPHA");
+    const slow = await startMcpTarget("slow_echo", "SLOW");
     const homeA = await mkdtemp("/tmp/cd-injection-a-");
     const homeB = await mkdtemp("/tmp/cd-injection-b-");
     homes.push(homeA, homeB);
@@ -481,7 +488,10 @@ describe("real isolated-daemon relay carrier", () => {
     await installCrossDaemon(homeA);
     await startDaemon(homeB, portB);
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
-    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} }]);
+    await writeTargets(homeB, [
+      { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} },
+      { name: "test-slow", url: slow.url, deadlineMs: 20_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: slow.manifest, tools: slow.tools }, enabled: true, headerRefs: {} },
+    ]);
     await installCrossDaemon(homeB);
     const a = await pairing(homeA);
     const b = await pairing(homeB);
@@ -490,23 +500,46 @@ describe("real isolated-daemon relay carrier", () => {
     await setRelayEnabled(b, true);
     await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
     await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
-    const createdAgent = await createRealAgent(a, homeA);
-    expect(createdAgent.id).toEqual(expect.any(String));
-    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
-    await waitForToolProxyReady(proxyPath);
-    const injected = await runInjectedProxy({ command: process.execPath, args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "alpha_echo");
-    expect(injected.tools).toEqual(alpha.tools);
-    expect(injected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
-    await rm(proxyPath, { force: true });
+    const alphaCachePath = resolve(homeA, "plugin-data", "cross-daemon", "remote-target-manifests.json");
+    await waitFor(async () => JSON.parse(readFileSync(alphaCachePath, "utf8")) as { entries?: Array<{ target?: string }> }, (cache) => cache.entries?.some((entry) => entry.target === "test-alpha") === true, "warm remote target manifest");
+    const warmAgent = await createRealAgent(a, homeA);
+    expect(warmAgent.id).toEqual(expect.any(String));
+    const warmProxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
+    await waitForToolProxyReady(warmProxyPath);
+    const warmInjected = await runInjectedProxy({ command: process.execPath, args: [warmProxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "alpha_echo");
+    expect(warmInjected.tools).toEqual(alpha.tools);
+    expect(warmInjected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
+    console.log(`REAL_DAEMON_INJECTION_WARM_SUMMARY PASS prelaunch-cache=true tools=${warmInjected.tools.length} schemas=exact; exitCode=0`);
+    await rm(warmProxyPath, { force: true });
+
+    slow.delayNextToolsList(12_000);
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-slow" }]);
+    const slowProxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-slow")));
+    const coldFirstAgent = await createRealAgent(a, homeA);
+    expect(coldFirstAgent.id).toEqual(expect.any(String));
+    expect(existsSync(slowProxyPath)).toBe(false);
+    expect(readFileSync(resolve(homeA, "daemon.log"), "utf8")).toContain("remote target test-slow discovery failed; no server was injected");
+    await waitFor(async () => JSON.parse(readFileSync(alphaCachePath, "utf8")) as { entries?: Array<{ target?: string }> }, (cache) => cache.entries?.some((entry) => entry.target === "test-slow") === true, "background remote target manifest");
+    const coldLaterAgent = await createRealAgent(a, homeA);
+    expect(coldLaterAgent.id).toEqual(expect.any(String));
+    await waitForToolProxyReady(slowProxyPath);
+    const coldInjected = await runInjectedProxy({ command: process.execPath, args: [slowProxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "slow_echo");
+    expect(coldInjected.tools).toEqual(slow.tools);
+    expect(coldInjected.call).toEqual({ content: [{ type: "text", text: "SLOW:through-injection" }] });
+    console.log(`REAL_DAEMON_INJECTION_COLD_SUMMARY PASS warning=visible first=no-server later=server background-cache=true; exitCode=0`);
+    await rm(slowProxyPath, { force: true });
+
     await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: false, headerRefs: {} }]);
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
     const disabledAgent = await createRealAgent(a, homeA);
     expect(disabledAgent.id).toEqual(expect.any(String));
+    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
     expect(existsSync(proxyPath)).toBe(false);
     await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: null, enabled: false, headerRefs: {} }]);
     const unpinnedAgent = await createRealAgent(a, homeA);
     expect(unpinnedAgent.id).toEqual(expect.any(String));
     expect(existsSync(proxyPath)).toBe(false);
-    console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS tools=${injected.tools.length} schemas=exact disabled=no-server unpinned=no-server; exitCode=0`);
+    console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS disabled=no-server unpinned=no-server; exitCode=0`);
   }, 300_000);
 
   it.skipIf(!enabled)("forwards two real Streamable HTTP MCP targets through A -> B -> A", async () => {
