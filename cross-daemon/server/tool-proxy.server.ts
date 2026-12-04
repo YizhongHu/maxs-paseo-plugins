@@ -1,9 +1,25 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OWNER_ONLY_DIR } from "./private-json.server";
 import type { ToolDefinition } from "./tools.server";
 
 const PROXY_FILE = "tool-proxy.cjs";
+
+export function isToolProxyReady(proxyPath: string): boolean {
+  try {
+    return statSync(proxyPath).isFile() && statSync(proxyPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForToolProxyReady(proxyPath: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!isToolProxyReady(proxyPath)) {
+    if (Date.now() >= deadline) throw new Error(`tool proxy was not ready: ${proxyPath}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 // The MCP server an agent's provider launches. It lists its tools itself and forwards each call to the
 // plugin over a local socket, so the tools' logic, and the message queue, live in the long-running
@@ -173,11 +189,16 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
 export function installToolProxy(stateDir: string, settings: { socketPath: string; tools: readonly ToolDefinition[] }): string {
   const proxyPath = join(stateDir, PROXY_FILE);
   const source = `(${toolProxyMain.toString()})(${JSON.stringify(settings)});\n`;
-  if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source) return proxyPath;
+  try {
+    if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source && isToolProxyReady(proxyPath)) return proxyPath;
+  } catch {
+    // Recreate a proxy that disappeared or became unreadable during startup.
+  }
   mkdirSync(stateDir, { recursive: true, mode: OWNER_ONLY_DIR });
   const staging = `${proxyPath}.${process.pid}.tmp`;
   writeFileSync(staging, source);
   renameSync(staging, proxyPath);
+  if (!isToolProxyReady(proxyPath)) throw new Error("tool proxy was not ready after installation");
   return proxyPath;
 }
 
@@ -188,10 +209,15 @@ export function installTargetProxy(
   const safeName = settings.target.replace(/[^A-Za-z0-9._-]/g, "_");
   const proxyPath = join(stateDir, `target-proxy-${safeName}.cjs`);
   const source = `(${toolProxyMain.toString()})(${JSON.stringify({ ...settings, tools: [...settings.tools] })});\n`;
-  if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source) return proxyPath;
+  try {
+    if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source && isToolProxyReady(proxyPath)) return proxyPath;
+  } catch {
+    // Recreate a proxy that disappeared or became unreadable during startup.
+  }
   mkdirSync(stateDir, { recursive: true, mode: OWNER_ONLY_DIR });
   const staging = `${proxyPath}.${process.pid}.tmp`;
   writeFileSync(staging, source);
   renameSync(staging, proxyPath);
+  if (!isToolProxyReady(proxyPath)) throw new Error("target proxy was not ready after installation");
   return proxyPath;
 }

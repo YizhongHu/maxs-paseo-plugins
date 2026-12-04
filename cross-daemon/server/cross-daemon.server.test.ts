@@ -17,6 +17,8 @@ import { createTargetHeaderStore } from "./target-header-store.server";
 import { TARGET_CONFIG_FILE, TARGET_CONFIG_VERSION } from "./target-config-file.server";
 import { writePrivateJson } from "./private-json.server";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
+import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
+import { REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -874,14 +876,14 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(configured.seenRequests).toHaveLength(0);
   });
 
-  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient, stateDirOverride?: Promise<string>) {
+  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient, stateDirOverride?: Promise<string>, storedPeers: Peer[] = [tower]) {
     const tools = [{ name: "lookup", description: "Read", inputSchema: { type: "object", properties: { id: { type: "string" } } } }];
     const manifest = targetManifestVersion(tools);
     const remoteTargetClient: RemoteTargetClient = client ?? {
       listTools: async () => ({ manifest, result: { tools } }),
       callTool: async (_peer, _target, name, args) => ({ manifest, result: { content: [{ type: "text", text: JSON.stringify({ name, args }) }] } }),
     };
-    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), [tower], stateDirOverride, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient }) };
+    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), storedPeers, stateDirOverride, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient }) };
   }
 
   it("discovers a peer registration through the production agent.create entrypoint", async () => {
@@ -891,13 +893,14 @@ describe("registered target configuration through the production RPC entrypoint"
       const created = await plugin.createAgent({ provider, cwd: "/repo" }) as { config: { mcpServers?: Record<string, { args?: string[] }> } };
       const config = created.config;
       expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
-      expect(config.mcpServers?.["relay-remote-tower-example-target"]?.args?.[0]).toContain("target-proxy-remote-tower-example-target.cjs");
+      const key = remoteTargetKey("tower", "example-target");
+      expect(config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(`target-proxy-${key}.cjs`);
     }
     const unsupported = await plugin.createAgent({ provider: "unsupported-provider", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(unsupported.config.mcpServers?.["relay-remote-tower-example-target"]).toBeUndefined();
+    expect(unsupported.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
     const lookalike = await plugin.createAgent({ provider: "codex-imaginary", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(lookalike.config.mcpServers?.["relay-remote-tower-example-target"]).toBeUndefined();
-    const proxySource = readFileSync(join(plugin.stateDir, "target-proxy-remote-tower-example-target.cjs"), "utf8");
+    expect(lookalike.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    const proxySource = readFileSync(join(plugin.stateDir, `target-proxy-${remoteTargetKey("tower", "example-target")}.cjs`), "utf8");
     expect(proxySource).toContain('"name":"lookup"');
     expect(proxySource).toContain('"inputSchema"');
     expect(proxySource).toContain(`"expectedManifest":"${manifest}"`);
@@ -912,17 +915,18 @@ describe("registered target configuration through the production RPC entrypoint"
     const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     const config = created.config;
     expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
-    expect(config.mcpServers?.["relay-remote-tower-example-target"]).toBeUndefined();
+    expect(config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
   });
 
   it("routes a registered proxy through the peer and refuses it after switch-off", async () => {
     vi.resetModules();
     const { plugin, manifest } = remotePlugin();
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
-    await expect(plugin.callTarget("remote-tower-example-target", "lookup", { id: "x" }, manifest))
+    const key = remoteTargetKey("tower", "example-target");
+    await expect(plugin.callTarget(key, "lookup", { id: "x" }, manifest))
       .resolves.toMatchObject({ result: { content: [{ type: "text" }] }, manifest });
     await plugin.switchTo(off);
-    await expect(plugin.callTarget("remote-tower-example-target", "lookup", { id: "x" }, manifest))
+    await expect(plugin.callTarget(key, "lookup", { id: "x" }, manifest))
       .resolves.toMatchObject({ error: "remote target forwarding is unavailable" });
   });
 
@@ -939,7 +943,7 @@ describe("registered target configuration through the production RPC entrypoint"
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
     currentTools = secondTools;
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
-    await expect(plugin.callTarget("remote-tower-example-target", "lookup", {}, manifest))
+    await expect(plugin.callTarget(remoteTargetKey("tower", "example-target"), "lookup", {}, manifest))
       .resolves.toMatchObject({ error: "remote target manifest changed" });
   });
 
@@ -958,8 +962,46 @@ describe("registered target configuration through the production RPC entrypoint"
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
     removed = true;
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
-    await expect(plugin.callTarget("remote-tower-example-target", "lookup", {}, manifest))
+    await expect(plugin.callTarget(remoteTargetKey("tower", "example-target"), "lookup", {}, manifest))
       .resolves.toMatchObject({ error: "remote target is unknown or disabled" });
+  });
+
+  it("invalidates old proxies when the caller removes a selection or blocks outbound access", async () => {
+    vi.resetModules();
+    const key = remoteTargetKey("tower", "example-target");
+    const selected = remotePlugin();
+    await selected.plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    await selected.plugin.switchTo(ready({ enabled: true, remoteTargets: [] }, "selection-removed"));
+    await expect(selected.plugin.callTarget(key, "lookup", {}, selected.manifest))
+      .resolves.toMatchObject({ error: "remote target is unknown or disabled" });
+
+    const blocked = remotePlugin();
+    await blocked.plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    await blocked.plugin.switchTo(ready({ enabled: true, remoteTargets: [{ peer: "tower", target: "example-target" }], peerAccess: { [tower.serverId]: { outbound: false } } }, "outbound-blocked"));
+    await expect(blocked.plugin.callTarget(key, "lookup", {}, blocked.manifest))
+      .resolves.toMatchObject({ error: "remote target is unknown or disabled" });
+  });
+
+  it("reports outcome-unknown when the caller switch turns off after dispatch", async () => {
+    vi.resetModules();
+    let resolveCallStarted!: () => void;
+    const callStarted = new Promise<void>((resolve) => { resolveCallStarted = resolve; });
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    const manifest = targetManifestVersion(tools);
+    const client: RemoteTargetClient = {
+      listTools: async () => ({ manifest, result: { tools } }),
+      callTool: async (_peer, _target, _name, _args, _expectedManifest, signal) => {
+        resolveCallStarted();
+        await new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new RelayCarrierError("outcome-unknown", "outcome-unknown", undefined, "unavailable", true)), { once: true }));
+        throw new Error("unreachable");
+      },
+    };
+    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+    await plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    const pending = plugin.callTarget(remoteTargetKey("tower", "example-target"), "lookup", {}, manifest);
+    await callStarted;
+    await plugin.switchTo(off);
+    await expect(pending).resolves.toMatchObject({ error: "outcome-unknown" });
   });
 
   it("uses a persisted manifest when discovery is temporarily unavailable", async () => {
@@ -973,8 +1015,73 @@ describe("registered target configuration through the production RPC entrypoint"
     };
     const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
     const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.["relay-remote-tower-example-target"]).toBeDefined();
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeDefined();
     expect(warning.mock.calls.flat().join("\n")).toContain("using its cached manifest");
+    warning.mockRestore();
+  });
+
+  it("rejects a cached manifest whose tools do not match its digest", async () => {
+    vi.resetModules();
+    const first = remotePlugin();
+    await first.plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    const cachePath = remoteTargetManifestsPath(first.plugin.stateDir);
+    const cache = JSON.parse(readFileSync(cachePath, "utf8")) as { version: number; entries: Array<{ manifest: { version: string; tools: unknown[] } }> };
+    cache.entries[0].manifest.tools = [{ name: "forged", inputSchema: { type: "object" } }];
+    writePrivateJson(cachePath, cache);
+    expect(readRemoteTargetManifests(first.plugin.stateDir)).toEqual([]);
+    expect(JSON.parse(readFileSync(cachePath, "utf8")).entries).toEqual([]);
+    const unavailable: RemoteTargetClient = {
+      listTools: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
+      callTool: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
+    };
+    const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
+    const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+  });
+
+  it("rejects invalid peer names in selectors and persisted manifests at load time", async () => {
+    expect(() => crossDaemonSettings.schema.parse({ enabled: true, remoteTargets: [{ peer: "bad/name", target: "example-target" }] })).toThrow();
+    const stateDir = join(makeTempDir("cd-invalid-cache-"), "cross-daemon");
+    mkdirSync(stateDir, { recursive: true });
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    writePrivateJson(remoteTargetManifestsPath(stateDir), {
+      version: 1,
+      entries: [{ key: remoteTargetKey("bad/name", "example-target"), peer: "bad/name", target: "example-target", manifest: { version: targetManifestVersion(tools), tools } }],
+    });
+    expect(readRemoteTargetManifests(stateDir)).toEqual([]);
+  });
+
+  it("bounds a stalled remote discovery before agent launch", async () => {
+    vi.useFakeTimers();
+    try {
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const stalled: RemoteTargetClient = {
+        listTools: async () => new Promise(() => {}),
+        callTool: async () => { throw new RelayCarrierError("unavailable", "unavailable"); },
+      };
+      const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], stalled);
+      const creating = plugin.createAgent({ provider: "claude", cwd: "/repo" }) as Promise<{ config: { mcpServers?: Record<string, unknown> } }>;
+      await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BUDGET_MS);
+      const created = await creating;
+      expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+      expect(warning.mock.calls.flat().join("\n")).toContain("discovery failed; no server was injected");
+      warning.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a visible warning and injects no server when a remote target is never pinned", async () => {
+    vi.resetModules();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const neverPinned: RemoteTargetClient = {
+      listTools: async () => { throw new RelayCarrierError("unknown-registration", "unknown-registration"); },
+      callTool: async () => { throw new RelayCarrierError("unknown-registration", "unknown-registration"); },
+    };
+    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], neverPinned);
+    const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(warning.mock.calls.flat().join("\n")).toContain("remote target example-target is no longer approved");
     warning.mockRestore();
   });
 
@@ -982,8 +1089,31 @@ describe("registered target configuration through the production RPC entrypoint"
     vi.resetModules();
     const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }, { peer: "tower", target: "second" }]);
     const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.["relay-remote-tower-example-target"]).toBeDefined();
-    expect(created.config.mcpServers?.["relay-remote-tower-second"]).toBeDefined();
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeDefined();
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "second")}`]).toBeDefined();
+  });
+
+  it("uses structured keys for separator collisions through agent injection and calls", async () => {
+    vi.resetModules();
+    const left: Peer = { serverId: "a-b", name: "left", link: tower.link };
+    const right: Peer = { serverId: "a", name: "right", link: tower.link };
+    const calls: string[] = [];
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    const manifest = targetManifestVersion(tools);
+    const client: RemoteTargetClient = {
+      listTools: async () => ({ manifest, result: { tools } }),
+      callTool: async (_peer, target) => { calls.push(target); return { manifest, result: { content: [] } }; },
+    };
+    const { plugin } = remotePlugin([{ peer: "a-b", target: "c" }, { peer: "a", target: "b-c" }], client, undefined, [left, right]);
+    const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    const first = remoteTargetKey("a-b", "c");
+    const second = remoteTargetKey("a", "b-c");
+    expect(first).not.toBe(second);
+    expect(created.config.mcpServers?.[`relay-${first}`]).toBeDefined();
+    expect(created.config.mcpServers?.[`relay-${second}`]).toBeDefined();
+    await expect(plugin.callTarget(first, "lookup", {}, manifest)).resolves.toMatchObject({ result: { content: [] } });
+    await expect(plugin.callTarget(second, "lookup", {}, manifest)).resolves.toMatchObject({ result: { content: [] } });
+    expect(calls).toEqual(["c", "b-c"]);
   });
 
   it("keeps header values sealed while the registered production path uses them locally", async () => {

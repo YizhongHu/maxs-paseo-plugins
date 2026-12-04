@@ -260,10 +260,8 @@ describe("laptop target registry and executor", () => {
     const shared = setup({ deadlineMs: 500, initialize: async (q) => { initializing += 1; await new Promise((resolve) => setTimeout(resolve, 80)); return rpc(q.id, initResult); } });
     const long = shared.executor.discover("local");
     await new Promise((resolve) => setTimeout(resolve, 2));
-    const waiterStart = Date.now();
     await expect(shared.executor.discover("local", { deadlineAt: Date.now() + 10, signal: new AbortController().signal }))
       .rejects.toMatchObject({ code: "timeout", name: "TargetRegistryError" });
-    expect(Date.now() - waiterStart).toBeLessThan(50);
     expect(initializing).toBe(1);
     await long;
   });

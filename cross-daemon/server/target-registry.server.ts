@@ -614,14 +614,14 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
 }
 
 export interface RemoteTargetClient {
-  listTools(peer: Peer, target: string, expectedManifest?: string): Promise<unknown>;
-  callTool(peer: Peer, target: string, name: string, args?: unknown, expectedManifest?: string): Promise<unknown>;
+  listTools(peer: Peer, target: string, expectedManifest?: string, signal?: AbortSignal): Promise<unknown>;
+  callTool(peer: Peer, target: string, name: string, args?: unknown, expectedManifest?: string, signal?: AbortSignal): Promise<unknown>;
 }
 
-export function createRemoteTargetClient(carrier: { call(peer: Peer, operation: string, payload: unknown, options: { deadlineAt: number; mutating: boolean }): Promise<unknown> }, deadlineMs = 30_000): RemoteTargetClient {
+export function createRemoteTargetClient(carrier: { call(peer: Peer, operation: string, payload: unknown, options: { deadlineAt: number; mutating: boolean; signal?: AbortSignal }): Promise<unknown> }, deadlineMs = 30_000): RemoteTargetClient {
   return {
-    listTools: (peer, target, expectedManifest) => carrier.call(peer, "mcp.tools/list", { kind: "tools/list", request: { target, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: false }),
-    callTool: (peer, target, name, args = {}, expectedManifest) => carrier.call(peer, "mcp.tools/call", { kind: "tools/call", request: { target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: true }),
+    listTools: (peer, target, expectedManifest, signal) => carrier.call(peer, "mcp.tools/list", { kind: "tools/list", request: { target, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: false, signal }),
+    callTool: (peer, target, name, args = {}, expectedManifest, signal) => carrier.call(peer, "mcp.tools/call", { kind: "tools/call", request: { target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: true, signal }),
   };
 }
 

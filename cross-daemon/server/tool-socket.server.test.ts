@@ -83,4 +83,32 @@ describe("serveTools", () => {
     dispose();
     await closed;
   });
+
+  it("enforces an absolute lifetime for a trickling half-open client", async () => {
+    const socketPath = join(makeTempDir("cd-"), "tools.sock");
+    stops.push(serveTools(socketPath, { definitions: [], call: async () => ({ text: "pong" }) }, undefined, undefined, {
+      readTimeoutMs: 1_000,
+      connectionLifetimeMs: 40,
+    }));
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection(socketPath);
+      let body = "";
+      let trickle: ReturnType<typeof setInterval> | undefined;
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (trickle) clearInterval(trickle);
+        if (error) reject(error);
+        else resolve(body);
+      };
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => (body += chunk));
+      socket.on("end", () => finish());
+      socket.on("close", () => finish(body ? undefined : new Error("socket closed without a reply")));
+      socket.on("error", (error) => { if (!body) finish(error); });
+      trickle = setInterval(() => socket.write('{"type":"call",'), 5);
+    });
+    expect(JSON.parse(reply)).toEqual({ error: "Tool request lifetime exceeded" });
+  });
 });
