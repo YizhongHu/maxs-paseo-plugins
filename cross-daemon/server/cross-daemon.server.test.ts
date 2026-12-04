@@ -842,6 +842,25 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(seenHeaders).toHaveLength(0);
   });
 
+  it("fails closed on a legacy refused URL before contacting its target", async () => {
+    vi.resetModules();
+    const registry = createTargetRegistry();
+    const seen: string[] = [];
+    const executor: TargetExecutor = {
+      discover: async () => { seen.push("discover"); return { manifest: configManifest, tools: configTools }; },
+      execute: async () => { seen.push("execute"); return { manifest: configManifest, result: {} }; },
+    };
+    const plugin = startPlugin(on, [], undefined, true, testDaemonKey, executor, registerCrossDaemon, {}, registry, (stateDir) => {
+      writePrivateJson(join(stateDir, TARGET_CONFIG_FILE), {
+        version: TARGET_CONFIG_VERSION,
+        targets: [{ name: "legacy", url: "http://127.1:43123/mcp", deadlineMs: 500, maxRequestBytes: 4096, maxResponseBytes: 4096, manifest: null, enabled: false, headerRefs: {} }],
+      });
+    });
+    await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "legacy" } })))
+      .rejects.toThrow("target configuration file is invalid");
+    expect(seen).toEqual([]);
+  });
+
   it("refuses target relay requests while the cross-daemon switch is off before registry lookup", async () => {
     vi.resetModules();
     const configured = configuredPlugin(configTarget({ enabled: true }));

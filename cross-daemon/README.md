@@ -376,6 +376,16 @@ paseo-cross-daemon-target approve --state-dir ./state --name example-target --ma
 The command writes owner-only files atomically and serializes concurrent updates. A pairing-link
 holder has broad daemon control as a platform limit; this local boundary is defense-in-depth.
 
+After adding the package with `paseo plugin add npm:paseo-cross-daemon@0.11.0`, create a disabled
+example registration in an isolated state directory:
+
+```bash
+paseo-cross-daemon-target register --state-dir ./target-state --name example-target --url http://127.0.0.1:43123/mcp
+```
+
+The command is the only writer of the two local files; the plugin only reads them. The example stays
+disabled until discovery, approval and an explicit enable command complete.
+
 This example is documentation only and is never contacted by the plugin. The registered relay
 handler accepts only `mcp.tools/list` and `mcp.tools/call`; no plugin or relay RPC can create,
 change, enable, re-pin, or read a registration URL or secret. The MCP SDK remains a

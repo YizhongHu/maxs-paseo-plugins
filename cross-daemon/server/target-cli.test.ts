@@ -18,6 +18,7 @@ import {
   TARGET_REGISTRY_MAX_TARGETS,
   TARGET_REGISTRY_MCP_PROTOCOL_VERSION,
   TARGET_REGISTRY_SEAL_PURPOSE,
+  isLoopbackHttpUrl,
   targetRegistrationConfigSchema,
 } from "../shared/target-registry.shared";
 import contract from "../shared/target-registry-contract.json";
@@ -137,6 +138,29 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
       expect(actual, url).toBe(expected);
     }
     expect(readLocalTargetConfig(s.stateDir).targets).toHaveLength(3);
+  });
+
+  it("keeps tricky URL parser decisions identical between the CLI and plugin", async () => {
+    const rows = [
+      ["http://127.0.0.1\\@evil.example/mcp", false],
+      ["http://127.0.0.1%40evil.example/mcp", false],
+      ["http://127.0.0.1%2eexample/mcp", false],
+      ["http://127.0.0.1./mcp", false],
+      ["http://localhost./mcp", false],
+      ["http://LOCALHOST:9/mcp", true],
+      ["http://0x7f000001/mcp", false],
+      ["http://2130706433/mcp", false],
+      ["http://0177.0.0.1/mcp", false],
+      ["http://[::ffff:127.0.0.1]/mcp", false],
+      ["http://127.0.0.1:80@evil.example/mcp", false],
+      ["http://127.0.0.1:80\\evil.example/mcp", false],
+    ] as const;
+    for (const [index, [url, expected]] of rows.entries()) {
+      const s = state();
+      expect(isLoopbackHttpUrl(url), url).toBe(expected);
+      const actual = (await run(["register", ...common(s), "--name", `url-${index}`, "--url", url])).code === 0;
+      expect(actual, url).toBe(expected);
+    }
   });
 
   it("refuses HTTP redirects at the discovery boundary", async () => {

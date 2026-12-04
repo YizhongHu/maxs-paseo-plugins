@@ -179,6 +179,7 @@ function validUrl(value) {
   if (typeof value !== "string") fail("target URL must be loopback HTTP");
   const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
   if (!authority || authority.includes("@")) fail("target URL must be loopback HTTP");
+  if (/[\\%\u0000-\u0020]/.test(authority)) fail("target URL must be loopback HTTP");
   const rawHost = authority.startsWith("[") ? authority.slice(0, authority.indexOf("]") + 1).toLowerCase() : authority.split(":", 1)[0].toLowerCase();
   if (!contract.loopbackHosts.includes(rawHost)) fail("target URL must be loopback HTTP");
   let url;

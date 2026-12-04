@@ -25,6 +25,7 @@ export function isLoopbackHttpUrl(value: string): boolean {
     const url = new URL(value);
     const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
     if (!authority || authority.includes("@")) return false;
+    if (/[\\%\u0000-\u0020]/.test(authority)) return false;
     const rawHost = authority.startsWith("[") ? authority.slice(0, authority.indexOf("]") + 1).toLowerCase() : authority.split(":", 1)[0].toLowerCase();
     return (url.protocol === "http:" || url.protocol === "https:")
       && TARGET_REGISTRY_LOOPBACK_HOSTS.includes(rawHost);
