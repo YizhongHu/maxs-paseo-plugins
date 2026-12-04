@@ -4,7 +4,7 @@ import { z } from "zod";
 export const crossDaemonSettings = defineSettings({
   id: "cross-daemon",
   scope: "host",
-  version: 1,
+  version: 3,
   schema: z.object({
     enabled: z.boolean().default(false),
     // For each peer with no entry in peerAccess. "allowed" keeps links made before per-peer access working.
@@ -12,6 +12,7 @@ export const crossDaemonSettings = defineSettings({
     // A direction left unset follows defaultPeerAccess.
     peerAccess: z.record(z.string(), z.object({ inbound: z.boolean().optional(), outbound: z.boolean().optional() })).default({}),
   }),
+  migrate: (values) => (typeof values === "object" && values !== null ? values : {}),
 });
 export type CrossDaemonSettings = z.output<typeof crossDaemonSettings.schema>;
 
@@ -67,7 +68,6 @@ export const setPeerPassword = defineRpc({
   input: z.object({ serverId: z.string().min(1), password: z.string().min(1).nullable() }),
   output: z.object({ passwordSet: z.boolean() }),
 });
-
 export const peerPasswordSource = z.enum(["announced", "set-here", "unreadable", "none"]);
 export type PeerPasswordSource = z.infer<typeof peerPasswordSource>;
 

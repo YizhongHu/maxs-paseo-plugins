@@ -13,7 +13,7 @@ import {
   type RelayCarrierClient,
   type RelayCarrierClientFactory,
 } from "./relay-carrier.server";
-import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 
 vi.mock("@getpaseo/client/internal/daemon-client", () => {
   throw Object.assign(new Error("Cannot find module '@getpaseo/client/internal/daemon-client'"), { code: "MODULE_NOT_FOUND" });
@@ -113,8 +113,8 @@ describe("relay carrier", () => {
     const oversized = await handleRelayCarrierRequest({
       protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
       requestId: randomUUID(), operation: "echo", deadlineMs: 1000, mutating: false, payload: null,
-    }, () => "x".repeat(300_000));
-    expect(oversized).toMatchObject({ status: "error", error: { code: "oversize" } });
+    }, () => "x".repeat(RELAY_CARRIER_MAX_RESPONSE_BYTES + 1));
+    expect(oversized).toMatchObject({ status: "error", error: { code: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)" } });
   });
 
   it("returns a typed handler error", async () => {
@@ -248,7 +248,7 @@ describe("relay carrier", () => {
     const requestId = randomUUID();
     const committed = createRelayCarrier({
       clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
-      clientFactory: fakeFactory(async () => ({ status: "ok", protocolVersion: 1, requestId, payload: "x".repeat(300_000) })),
+      clientFactory: fakeFactory(async () => ({ status: "ok", protocolVersion: 1, requestId, payload: "x".repeat(RELAY_CARRIER_MAX_RESPONSE_BYTES + 1) })),
     });
     await expect(committed.call(peer, "write", null, { requestId, deadlineAt: Date.now() + 1000, mutating: true }))
       .rejects.toMatchObject({ code: "outcome-unknown", requestId, causeCode: "oversize" });

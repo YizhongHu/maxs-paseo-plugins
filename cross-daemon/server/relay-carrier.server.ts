@@ -13,6 +13,7 @@ import {
   RELAY_CARRIER_MAX_RESPONSE_BYTES,
   RELAY_CARRIER_MAX_DEADLINE_MS,
   RELAY_CARRIER_PROTOCOL_VERSION,
+  RELAY_CARRIER_OVERSIZE_HINT,
   relayCarrierReplySchema,
   relayCarrierRequestSchema,
   type RelayCarrierReply,
@@ -108,6 +109,17 @@ export function createHostDaemonClient(config: DaemonClientConfig, load: DaemonC
   };
 }
 
+// Test and local host integrations that already hold a pairing offer may use the same direct
+// DaemonClient path as the host, without wrapping the call in the target relay carrier.
+export function createPeerDaemonClient(peer: Peer): RelayCarrierClient {
+  return createHostDaemonClient({
+    ...peerConnectionConfig(peer),
+    clientId: `cross-daemon-direct-${randomUUID()}`,
+    clientType: "cli",
+    reconnect: { enabled: false },
+  });
+}
+
 const defaultClientFactory: RelayCarrierClientFactory = {
   create: createHostDaemonClient,
 };
@@ -134,6 +146,8 @@ export interface RelayCarrierHandler {
 export interface RelayCarrierHandlerContext {
   deadlineAt: number;
   signal: AbortSignal;
+  markExecutionStarted: () => void;
+  resetExecutionStarted: () => void;
 }
 
 function wireBytes(value: unknown): number {
@@ -160,7 +174,7 @@ function assertReplySize(reply: RelayCarrierReply): void {
 
 const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
   malformed: "relay carrier reply was unusable",
-  oversize: "relay carrier message exceeded the size limit",
+  oversize: RELAY_CARRIER_OVERSIZE_HINT,
   "version-mismatch": "relay carrier version preflight failed",
   unavailable: "relay carrier is unavailable",
   timeout: "relay carrier deadline expired",
@@ -170,7 +184,8 @@ const SAFE_ERROR_MESSAGES: Record<RelayCarrierErrorCode, string> = {
   "unknown-registration": "target registration is unknown or disabled",
 };
 
-function safeMessage(code: RelayCarrierErrorCode): string {
+function safeMessage(code: RelayCarrierErrorCode, causeCode?: RelayCarrierErrorCode): string {
+  if (causeCode === "oversize") return RELAY_CARRIER_OVERSIZE_HINT;
   return SAFE_ERROR_MESSAGES[code];
 }
 
@@ -179,12 +194,13 @@ export function relayCarrierErrorReply(
   code: RelayCarrierErrorCode,
   message: string,
   executionStarted = false,
+  causeCode?: RelayCarrierErrorCode,
 ): RelayCarrierReply {
   return {
     status: "error",
     protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
     requestId,
-    error: { code, message: safeMessage(code), executionStarted },
+    error: { code, message: safeMessage(code, causeCode), executionStarted },
   };
 }
 
@@ -213,9 +229,12 @@ export async function handleRelayCarrierRequest(
   const handlerBudget = Math.max(0, request.deadlineMs - Math.max(0, handlerStartedAt - now));
   if (handlerBudget <= 0) return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired");
   const handlerController = new AbortController();
+  let handlerExecutionStarted = true;
   const handlerContext: RelayCarrierHandlerContext = {
     deadlineAt: handlerStartedAt + handlerBudget,
     signal: handlerController.signal,
+    markExecutionStarted: () => { handlerExecutionStarted = true; },
+    resetExecutionStarted: () => { handlerExecutionStarted = false; },
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -223,7 +242,7 @@ export async function handleRelayCarrierRequest(
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         handlerController.abort();
-        reject(new RelayCarrierError("timeout", "relay carrier request deadline expired", request.requestId, undefined, true));
+        reject(new RelayCarrierError("timeout", "relay carrier request deadline expired", request.requestId, undefined, handlerExecutionStarted));
       }, handlerBudget);
     });
     const payload = await Promise.race([handlerPromise, timeout]);
@@ -231,12 +250,12 @@ export async function handleRelayCarrierRequest(
     const parsedReply = relayCarrierReplySchema.parse(reply);
     assertReplySize(parsedReply);
     if (Date.now() - now >= request.deadlineMs) {
-      return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired", true);
+      return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired", handlerExecutionStarted);
     }
     return parsedReply;
   } catch (error) {
-    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? true);
-    return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", true);
+    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? handlerExecutionStarted, error.causeCode);
+    return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", handlerExecutionStarted);
   } finally {
     if (timer) clearTimeout(timer);
     handlerController.abort();
@@ -379,11 +398,12 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
           assertReplySize(reply.data);
           if (reply.data.status === "error") {
+            const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
             throw new RelayCarrierError(
               reply.data.error.code,
-              safeMessage(reply.data.error.code),
+              oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
               requestId,
-              reply.data.error.executionStarted ? reply.data.error.code : undefined,
+              oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
               reply.data.error.executionStarted,
             );
           }
@@ -395,8 +415,9 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       } catch (error) {
         const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId);
         const provenPreDispatch = failure.executionStarted === false;
+        const causeCode = failure.causeCode ?? failure.code;
         const finalFailure = callOptions.mutating && dispatched && !provenPreDispatch
-          ? new RelayCarrierError("outcome-unknown", safeMessage("outcome-unknown"), requestId, failure.code)
+          ? new RelayCarrierError("outcome-unknown", causeCode === "oversize" ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage("outcome-unknown"), requestId, causeCode, true)
           : new RelayCarrierError(failure.code, safeMessage(failure.code), requestId, failure.causeCode);
         log(`${finalFailure.code} request ${requestId}`);
         throw finalFailure;

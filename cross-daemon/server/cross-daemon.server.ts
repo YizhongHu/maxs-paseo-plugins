@@ -27,10 +27,11 @@ import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.
 import { installToolProxy } from "./tool-proxy.server";
 import { serveTools } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
-import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
-import { relayCarrierRpc, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
+import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
-import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor } from "./target-registry.server";
+import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
+import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 
@@ -42,6 +43,7 @@ interface CrossDaemonDependencies {
   ownDaemon(): Promise<DaemonIdentity>;
   relayHandler?: RelayCarrierHandler;
   targetExecutor?: TargetExecutor;
+  targetRegistry?: TargetRegistry;
 }
 
 function startToolServer(
@@ -68,13 +70,58 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
   const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon }));
   let testPeer: Peer | undefined;
   toolServer.catch((error: unknown) => console.error("cross-daemon: the tool server did not start", error));
+  const configuredTargetNames = new Set<string>();
+  const syncConfiguredTargets = async () => {
+    if (!targetRegistry) return;
+    let configs: Awaited<ReturnType<typeof readLocalTargetConfig>>["targets"];
+    try {
+      configs = (await readLocalTargetConfig(await stateDir)).targets;
+    } catch (error) {
+      if (error instanceof TargetConfigFileError) {
+        for (const name of configuredTargetNames) targetRegistry.remove(name);
+        configuredTargetNames.clear();
+        throw error;
+      }
+      throw error;
+    }
+    const headers = (await stores).targetHeaders;
+    const configured = new Set(configs.map((config) => config.name));
+    for (const name of configuredTargetNames) {
+      if (!configured.has(name)) targetRegistry.remove(name);
+    }
+    configuredTargetNames.clear();
+    for (const config of configs) {
+      const storedHeaders = headers.read(config.name);
+      const resolvedHeaders = Object.fromEntries(Object.entries(config.headerRefs)
+        .flatMap(([header, reference]) => storedHeaders[reference] === undefined ? [] : [[header, storedHeaders[reference]] as const]));
+      const missingHeader = Object.values(config.headerRefs).some((reference) => storedHeaders[reference] === undefined);
+      const manifest = config.manifest ?? { version: "0".repeat(64), tools: [] };
+      const target = {
+        name: config.name,
+        url: config.url,
+        manifest,
+        deadlineMs: config.deadlineMs,
+        maxRequestBytes: config.maxRequestBytes,
+        maxResponseBytes: config.maxResponseBytes,
+        enabled: config.enabled && config.manifest !== null && !missingHeader,
+        headers: resolvedHeaders,
+      };
+      const existing = targetRegistry.snapshot(config.name);
+      if (!existing || existing.discoveryAllowed !== !missingHeader || JSON.stringify(existing.target) !== JSON.stringify(target)) {
+        targetRegistry.register(target, { discoveryAllowed: !missingHeader });
+      }
+      configuredTargetNames.add(config.name);
+    }
+  };
+  const refreshConfiguredTargets = () => syncConfiguredTargets();
+  targetRegistry?.setBeforeDispatch(refreshConfiguredTargets);
   const dropPeersNotAllowed = async () => {
     const { peers } = await stores;
     const switchedOnValues = switchedOnSettings(await settings.read());
@@ -85,6 +132,7 @@ export function registerCrossDaemon(
   // remains unavailable until a future feature supplies a target handler; keeping
   // the endpoint registered gives callers a typed, fail-closed response.
   server.handle(relayCarrierRpc, async (input) => {
+    await refreshConfiguredTargets();
     const daemon = await ownDaemon();
     try {
       assertLocalRelayCarrierVersion({ daemonVersion: daemon.version });
@@ -100,11 +148,11 @@ export function registerCrossDaemon(
     const handler = targetHandler || relayHandler
       ? async (request: Parameters<RelayCarrierHandler>[0], context: Parameters<RelayCarrierHandler>[1]) => {
           if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
-            if (!targetHandler) throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+            if (!targetHandler) throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
             return targetHandler(request, context);
           }
           if (relayHandler) return relayHandler(request, context);
-          throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+          throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
         }
       : undefined;
     return handleRelayCarrierRequest(input, handler);
@@ -128,6 +176,48 @@ export function registerCrossDaemon(
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
       if (request.kind === "tools/list") return createRemoteTargetClient(createRelayCarrier()).listTools(peer, request.request.target, request.request.expectedManifest);
       return createRemoteTargetClient(createRelayCarrier()).callTool(peer, request.request.target, request.request.name, request.request.arguments, request.request.expectedManifest);
+    });
+    server.handle(relayCarrierTestPolicyTrigger, async ({ peer, action }) => {
+      const offer = parseConnectionOfferFromUrl(peer.link);
+      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
+      const client = createPeerDaemonClient(peer);
+      await client.connect();
+      try {
+        const baseline = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        if (typeof baseline !== "object" || baseline === null || typeof Reflect.get(baseline, "revision") !== "string" || typeof Reflect.get(baseline, "values") !== "object") {
+          throw new RelayCarrierError("unavailable", "peer settings could not be read");
+        }
+        const field = (value: unknown, key: string): unknown => (value as Record<string, unknown>)[key];
+        const values = { ...(Reflect.get(baseline, "values") as Record<string, unknown>), enabled: action === "enable", targets: [{ name: "example-target" }] };
+        const write = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.write", { revision: Reflect.get(baseline, "revision"), values });
+        const afterWrite = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const reset = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.reset", { revision: field(afterWrite, "revision") });
+        const afterReset = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const restore = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.write", { revision: field(afterReset, "revision"), values: field(baseline, "values") });
+        const finalState = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const removedRpcRejections: boolean[] = [];
+        for (const [method, input] of [
+          ["cross-daemon.target-discover", { name: "example-target" }],
+          ["cross-daemon.target-set-header", { name: "example-target", reference: "example-token", value: "SYNTHETIC_SECRET_CANARY" }],
+        ] as const) {
+          try {
+            await client.invokePluginRpc("cross-daemon", method, input);
+            removedRpcRejections.push(false);
+          } catch {
+            removedRpcRejections.push(true);
+          }
+        }
+        return {
+          action,
+          writeStatus: field(write, "status"),
+          resetStatus: field(reset, "status"),
+          restoreStatus: field(restore, "status"),
+          settingsRestored: JSON.stringify(field(finalState, "values")) === JSON.stringify(field(baseline, "values")),
+          removedRpcRejections,
+        };
+      } finally {
+        await client.close().catch(() => {});
+      }
     });
   }
 
@@ -199,7 +289,10 @@ export function registerCrossDaemon(
   });
 
   dropPeersNotAllowed().catch((error: unknown) => console.error("cross-daemon: could not drop peers at start", error));
-  const unsubscribe = settings.subscribe(dropPeersNotAllowed);
+  refreshConfiguredTargets().catch((error: unknown) => console.error("cross-daemon: could not load target registrations", error));
+  const unsubscribe = settings.subscribe(async (state) => {
+    await dropPeersNotAllowed();
+  });
   return async () => {
     unsubscribe();
     (await toolServer).stop();

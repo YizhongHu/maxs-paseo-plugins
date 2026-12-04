@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   TARGET_REGISTRY_MAX_REQUEST_BYTES,
   TARGET_REGISTRY_MAX_RESPONSE_BYTES,
+  TARGET_REGISTRY_OVERSIZE_HINT,
   targetCallRequestSchema,
   targetRegistrationSchema,
   targetRequestSchema,
@@ -31,6 +32,7 @@ class TargetSessionExpiredError extends Error {
 export interface TargetExecutionContext {
   deadlineAt: number;
   signal: AbortSignal;
+  markExecutionStarted?: () => void;
 }
 
 interface DispatchPhase {
@@ -41,7 +43,7 @@ function bytes(value: unknown): number {
   try {
     return new TextEncoder().encode(JSON.stringify(value) ?? "null").byteLength;
   } catch {
-    throw new TargetRegistryError("oversize", "target message is not JSON serializable");
+    throw new TargetRegistryError("oversize", TARGET_REGISTRY_OVERSIZE_HINT);
   }
 }
 
@@ -68,26 +70,48 @@ export function targetManifestVersion(tools: unknown): string {
 }
 
 export interface TargetRegistry {
-  register(input: TargetRegistration): TargetRegistration;
+  register(input: TargetRegistration, options?: { discoveryAllowed?: boolean }): TargetRegistration;
   get(name: string): TargetRegistration | undefined;
+  snapshot(name: string): { target: TargetRegistration; generation: number; discoveryAllowed: boolean } | undefined;
+  isCurrent(name: string, generation: number): boolean;
+  setBeforeDispatch(hook: (name: string) => Promise<void> | void): void;
+  beforeDispatch(name: string): Promise<void> | void;
   list(): TargetRegistration[];
   remove(name: string): boolean;
 }
 
 export function createTargetRegistry(initial: readonly TargetRegistration[] = []): TargetRegistry {
-  const targets = new Map<string, TargetRegistration>();
-  const register = (input: TargetRegistration) => {
+  const targets = new Map<string, { target: TargetRegistration; generation: number; discoveryAllowed: boolean }>();
+  const generations = new Map<string, number>();
+  let beforeDispatch: (name: string) => Promise<void> | void = () => {};
+  const register = (input: TargetRegistration, options: { discoveryAllowed?: boolean } = {}) => {
     const target = targetRegistrationSchema.parse(input);
     if (!isLoopbackHttpUrl(target.url)) throw new TargetRegistryError("unavailable", "target URL must be loopback HTTP");
-    targets.set(target.name, { ...target, headers: { ...target.headers } });
-    return targets.get(target.name)!;
+    const generation = (generations.get(target.name) ?? 0) + 1;
+    generations.set(target.name, generation);
+    targets.set(target.name, { target: { ...target, headers: { ...target.headers } }, generation, discoveryAllowed: options.discoveryAllowed ?? true });
+    return targets.get(target.name)!.target;
   };
   for (const target of initial) register(target);
   return {
     register,
-    get: (name) => targets.get(name),
-    list: () => [...targets.values()].map((target) => ({ ...target, headers: { ...target.headers } })),
-    remove: (name) => targets.delete(name),
+    get: (name) => {
+      const entry = targets.get(name);
+      return entry ? { ...entry.target, headers: { ...entry.target.headers } } : undefined;
+    },
+    snapshot: (name) => {
+      const entry = targets.get(name);
+      return entry ? { target: { ...entry.target, headers: { ...entry.target.headers } }, generation: entry.generation, discoveryAllowed: entry.discoveryAllowed } : undefined;
+    },
+    isCurrent: (name, generation) => targets.get(name)?.generation === generation,
+    setBeforeDispatch: (hook) => { beforeDispatch = hook; },
+    beforeDispatch: (name: string) => beforeDispatch(name),
+    list: () => [...targets.values()].map(({ target }) => ({ ...target, headers: { ...target.headers } })),
+    remove: (name) => {
+      const removed = targets.delete(name);
+      if (removed) generations.set(name, (generations.get(name) ?? 0) + 1);
+      return removed;
+    },
   };
 }
 
@@ -112,7 +136,7 @@ function safeTargetError(code: TargetErrorCode, executionStarted = false): Targe
     timeout: "target request timed out",
     "outcome-unknown": "target mutation outcome is unknown; reconcile before retrying",
     "manifest-drift": "target manifest changed; rediscover before calling",
-    oversize: "target message exceeded the size limit",
+    oversize: TARGET_REGISTRY_OVERSIZE_HINT,
     "unknown-registration": "target registration is unknown or disabled",
   }[code], executionStarted);
 }
@@ -131,7 +155,12 @@ function assertDeadline(context: TargetExecutionContext): void {
 
 function classifyFailure(error: unknown, phase: DispatchPhase, mutating: boolean): TargetRegistryError {
   if (error instanceof TargetRegistryError && error.code === "outcome-unknown") return error;
-  if (mutating && phase.dispatched) return safeTargetError("outcome-unknown", true);
+  if (mutating && phase.dispatched) {
+    if (error instanceof TargetRegistryError && error.code === "oversize") {
+      return new TargetRegistryError("outcome-unknown", TARGET_REGISTRY_OVERSIZE_HINT, true);
+    }
+    return safeTargetError("outcome-unknown", true);
+  }
   if (error instanceof TargetRegistryError) return error;
   if (error instanceof Error && error.name === "AbortError") return safeTargetError("timeout");
   return safeTargetError("unavailable");
@@ -320,6 +349,8 @@ function validateCallResult(result: unknown): unknown {
 
 type Session = {
   generation: number;
+  url: string;
+  headersFingerprint: string;
   status: "initializing" | "ready";
   sessionId?: string;
   protocolVersion?: string;
@@ -328,13 +359,12 @@ type Session = {
 
 export interface TargetExecutor {
   execute(request: TargetRequest, context?: TargetExecutionContext): Promise<{ manifest: string; result: unknown }>;
-  discover(name: string, context?: TargetExecutionContext): Promise<{ manifest: string; tools: unknown[] }>;
+  discover(name: string, context?: TargetExecutionContext, options?: { allowDisabled?: boolean; verifyManifest?: boolean }): Promise<{ manifest: string; tools: unknown[] }>;
 }
 
 export function createTargetExecutor(options: { registry: TargetRegistry; fetch?: TargetFetch }): TargetExecutor {
   const fetchTarget = options.fetch ?? (globalThis.fetch as unknown as TargetFetch);
   const sessions = new Map<string, Session>();
-  let nextGeneration = 0;
 
   const createContext = (target: TargetRegistration, parent?: TargetExecutionContext): { context: TargetExecutionContext; cleanup: (failed?: boolean) => void } => {
     const controller = new AbortController();
@@ -346,7 +376,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
     const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
     return {
-      context: { deadlineAt, signal: controller.signal },
+      context: { deadlineAt, signal: controller.signal, markExecutionStarted: parent?.markExecutionStarted },
       cleanup: (failed = false) => {
         clearTimeout(timer);
         if (parent) parent.signal.removeEventListener("abort", onParentAbort);
@@ -375,20 +405,30 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
   };
 
-  const getEnabled = (name: string): TargetRegistration => {
-    const target = options.registry.get(name);
-    if (!target || !target.enabled) throw safeTargetError("unknown-registration");
-    return target;
+  type TargetSnapshot = NonNullable<ReturnType<TargetRegistry["snapshot"]>>;
+
+  const getTarget = (name: string, allowDisabled = false): TargetSnapshot => {
+    const snapshot = options.registry.snapshot(name);
+    if (!snapshot || (!allowDisabled && !snapshot.target.enabled) || (allowDisabled && !snapshot.discoveryAllowed)) throw safeTargetError("unknown-registration");
+    return snapshot;
+  };
+
+  const headersFingerprint = (headers: Record<string, string>): string => JSON.stringify(Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)));
+  const refreshCurrent = async (name: string, context: TargetExecutionContext): Promise<void> => {
+    assertDeadline(context);
+    await options.registry.beforeDispatch(name);
+    assertDeadline(context);
   };
 
   const requestTarget = async (
-    target: TargetRegistration,
+    snapshot: TargetSnapshot,
     method: string,
     params: unknown,
     mutating: boolean,
     context: TargetExecutionContext,
     phase: DispatchPhase,
   ): Promise<unknown> => {
+    const target = snapshot.target;
     const requestId = method.startsWith("notifications/") ? undefined : randomUUID();
     const body = JSON.stringify({ jsonrpc: "2.0", ...(requestId ? { id: requestId } : {}), method, params });
     if (new TextEncoder().encode(body).byteLength > Math.min(target.maxRequestBytes, TARGET_REGISTRY_MAX_REQUEST_BYTES)) throw safeTargetError("oversize");
@@ -408,7 +448,11 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     requestController.signal.addEventListener("abort", forwardAbort, { once: true });
     let response: TargetFetchResponse | undefined;
     try {
-      assertDeadline(context);
+      await refreshCurrent(target.name, context);
+      // This synchronous check is deliberately adjacent to fetch: a disable after the request is
+      // sent cannot recall it, so a mutating result after that point is outcome-unknown.
+      if (!options.registry.isCurrent(target.name, snapshot.generation)) throw safeTargetError("unknown-registration");
+      if (mutating) context.markExecutionStarted?.();
       phase.dispatched = true;
       response = await fetchTarget(target.url, { method: "POST", headers, body, signal: requestSignal.signal, redirect: "error" });
       if (response.status === 404 && method !== "initialize") {
@@ -425,7 +469,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       }
       if (parsed.kind === "empty") return undefined;
       const responseSessionId = response.headers?.get("mcp-session-id") ?? undefined;
-      if (responseSessionId && session && sessions.get(target.name) === session) session.sessionId = responseSessionId;
+      if (responseSessionId && session && sessions.get(target.name) === session && options.registry.isCurrent(target.name, snapshot.generation)) session.sessionId = responseSessionId;
       return parsed.result;
     } catch (error) {
       requestController.abort();
@@ -441,15 +485,21 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
   };
 
-  const initialize = async (target: TargetRegistration, context: TargetExecutionContext): Promise<void> => {
+  const initialize = async (snapshot: TargetSnapshot, context: TargetExecutionContext): Promise<void> => {
+    const target = snapshot.target;
+    const fingerprint = headersFingerprint(target.headers);
     const existing = sessions.get(target.name);
-    if (existing?.initializing) return waitWithContext(existing.initializing, context);
-    if (existing?.status === "ready") return;
-    const session: Session = { generation: ++nextGeneration, status: "initializing" };
+    if (existing && (existing.generation !== snapshot.generation || existing.url !== target.url || existing.headersFingerprint !== fingerprint)) {
+      sessions.delete(target.name);
+    }
+    const current = sessions.get(target.name);
+    if (current?.initializing) return waitWithContext(current.initializing, context);
+    if (current?.status === "ready") return;
+    const session: Session = { generation: snapshot.generation, url: target.url, headersFingerprint: fingerprint, status: "initializing" };
     const initializing = (async () => {
       sessions.set(target.name, session);
       const initPhase: DispatchPhase = { dispatched: false };
-      const result = await requestTarget(target, "initialize", {
+      const result = await requestTarget(snapshot, "initialize", {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: { name: "paseo-cross-daemon", version: "0.11.0" },
@@ -457,7 +507,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       const negotiated = validateInitializeResult(result);
       session.protocolVersion = negotiated.protocolVersion;
       const notificationPhase: DispatchPhase = { dispatched: false };
-      await requestTarget(target, "notifications/initialized", {}, false, context, notificationPhase);
+      await requestTarget(snapshot, "notifications/initialized", {}, false, context, notificationPhase);
       session.status = "ready";
     })();
     session.initializing = initializing;
@@ -473,21 +523,21 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
   };
 
   const requestMcp = async (
-    target: TargetRegistration,
+    snapshot: TargetSnapshot,
     method: "tools/list" | "tools/call",
     params: unknown,
     mutating: boolean,
     context: TargetExecutionContext,
     phase: DispatchPhase = { dispatched: false },
   ): Promise<unknown> => {
-    await initialize(target, context);
+    await initialize(snapshot, context);
     try {
-      return await requestTarget(target, method, params, mutating, context, phase);
+      return await requestTarget(snapshot, method, params, mutating, context, phase);
     } catch (error) {
       if (!mutating && error instanceof TargetSessionExpiredError) {
-        await initialize(target, context);
+        await initialize(snapshot, context);
         try {
-          return await requestTarget(target, method, params, false, context, phase);
+          return await requestTarget(snapshot, method, params, false, context, phase);
         } catch (retryError) {
           if (retryError instanceof TargetSessionExpiredError) throw safeTargetError("unavailable");
           throw retryError;
@@ -497,13 +547,14 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
   };
 
-  const discoverWithContext = async (name: string, context: TargetExecutionContext) => {
-    const target = getEnabled(name);
+  const discoverWithContext = async (name: string, context: TargetExecutionContext, allowDisabled: boolean, verifyManifest: boolean) => {
+    const snapshot = getTarget(name, allowDisabled);
+    const target = snapshot.target;
     const tools: unknown[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < MAX_PAGINATED_TOOL_PAGES; page += 1) {
-      const result = await requestMcp(target, "tools/list", cursor ? { cursor } : {}, false, context);
+      const result = await requestMcp(snapshot, "tools/list", cursor ? { cursor } : {}, false, context);
       const pageResult = validateToolsListResult(result);
       tools.push(...pageResult.tools);
       if (!pageResult.nextCursor) break;
@@ -513,17 +564,17 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       if (page === MAX_PAGINATED_TOOL_PAGES - 1) throw safeTargetError("oversize");
     }
     const manifest = targetManifestVersion(tools);
-    if (target.manifest.version !== manifest) throw safeTargetError("manifest-drift");
+    if (verifyManifest && target.manifest.version !== manifest) throw safeTargetError("manifest-drift");
     return { manifest, tools };
   };
 
   return {
-    async discover(name, parent) {
-      const target = getEnabled(name);
-      const { context, cleanup } = createContext(target, parent);
+    async discover(name, parent, options = {}) {
+      const snapshot = getTarget(name, options.allowDisabled === true);
+      const { context, cleanup } = createContext(snapshot.target, parent);
       let failed = false;
       try {
-        return await discoverWithContext(name, context);
+        return await discoverWithContext(name, context, options.allowDisabled === true, options.verifyManifest !== false);
       } catch (error) {
         failed = true;
         throw error;
@@ -533,13 +584,14 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     },
     async execute(input, parent) {
       const request = targetRequestSchema.parse(input);
-      const target = getEnabled(request.request.target);
+      const snapshot = getTarget(request.request.target);
+      const target = snapshot.target;
       const { context, cleanup } = createContext(target, parent);
       const phase: DispatchPhase = { dispatched: false };
       const callPhase: DispatchPhase = { dispatched: false };
       let failed = false;
       try {
-        const discovered = await discoverWithContext(target.name, context);
+        const discovered = await discoverWithContext(target.name, context, false, true);
         if (request.request.expectedManifest && request.request.expectedManifest !== discovered.manifest) throw safeTargetError("manifest-drift");
         if (request.kind === "tools/list") {
           const response = { manifest: discovered.manifest, result: { tools: discovered.tools } };
@@ -547,9 +599,11 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
           return response;
         }
         const call = targetCallRequestSchema.parse(request.request);
-        const result = validateCallResult(await requestMcp(target, "tools/call", { name: call.name, arguments: call.arguments }, true, context, callPhase));
+        const result = validateCallResult(await requestMcp(snapshot, "tools/call", { name: call.name, arguments: call.arguments }, true, context, callPhase));
         const response = targetResponseSchema.parse({ manifest: discovered.manifest, result });
-        if (bytes(response) > target.maxResponseBytes) throw safeTargetError("outcome-unknown", true);
+        if (bytes(response) > target.maxResponseBytes) {
+          throw new TargetRegistryError("outcome-unknown", TARGET_REGISTRY_OVERSIZE_HINT, true);
+        }
         return response;
       } catch (error) {
         failed = true;
@@ -586,14 +640,16 @@ function validateTargetRelayBinding(request: { operation: string; mutating: bool
 
 export function targetRelayHandler(executor: TargetExecutor): RelayCarrierHandler {
   return async (request, context?: RelayCarrierHandlerContext) => {
-    if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+    if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
     const targetRequest = validateTargetRelayBinding(request);
+    if (context) context.resetExecutionStarted();
     try {
       return await executor.execute(targetRequest, context);
     } catch (error) {
       if (error instanceof TargetRegistryError) {
         const code = error.executionStarted && error.code !== "outcome-unknown" ? "outcome-unknown" : error.code;
-        throw new RelayCarrierError(code, error.message, undefined, undefined, error.executionStarted || code === "outcome-unknown");
+        const causeCode = error.code === "outcome-unknown" && error.message === TARGET_REGISTRY_OVERSIZE_HINT ? "oversize" : undefined;
+        throw new RelayCarrierError(code, error.message, undefined, causeCode, error.executionStarted || code === "outcome-unknown");
       }
       throw error;
     }
@@ -606,7 +662,7 @@ export function installTestTargetsFromEnvironment(registry: TargetRegistry): voi
   if (!raw) throw new Error("test target hook requires PASEO_CROSS_DAEMON_TEST_CONFIG");
   const parsed = JSON.parse(raw) as unknown;
   if (typeof parsed !== "object" || parsed === null) throw new Error("invalid test target configuration");
-  for (const name of ["test-alpha", "test-beta"] as const) {
+  for (const name of ["test-alpha", "test-beta", "test-disabled"] as const) {
     const config = (parsed as Record<string, unknown>)[name];
     if (typeof config !== "object" || config === null) throw new Error(`missing fixed test target ${name}`);
     registry.register({ ...(config as TargetRegistration), name });
