@@ -370,9 +370,10 @@ describe("real isolated-daemon relay carrier", () => {
     })();
     expect(disabledOutcome).toContain("target registration is unknown or disabled");
     expect(disabled.wasContacted()).toBe(false);
-    const policyOutcomes = await Promise.all(["create", "change", "enable"].map(async (action) => {
-      return invokePlugin(a, "cross-daemon.test-target-policy", { peer, action });
-    }));
+    const policyOutcomes: unknown[] = [];
+    for (const action of ["create", "change", "enable"] as const) {
+      policyOutcomes.push(await invokePlugin(a, "cross-daemon.test-target-policy", { peer, action }));
+    }
     const targetFile = resolve(homeB, "plugin-data", "cross-daemon", "targets.json");
     expect(policyOutcomes).toHaveLength(3);
     for (const outcome of policyOutcomes) {
