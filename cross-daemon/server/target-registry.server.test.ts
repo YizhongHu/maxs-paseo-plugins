@@ -178,6 +178,56 @@ describe("laptop target registry and executor", () => {
     expect(calls).toBe(0);
   });
 
+  it("propagates dispatch state through carrier timeout paths", async () => {
+    const slowMutation = setup({ onRequest: (q) => q.method === "tools/list"
+      ? rpc(q.id, { tools })
+      : new Promise<TargetFetchResponse>((resolve) => { setTimeout(() => resolve(rpc(q.id, { content: [] })), 300); }) });
+    const afterDispatch = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, targetRelayHandler(slowMutation.executor));
+    expect(slowMutation.seen.some(({ q }) => q.method === "tools/call")).toBe(true);
+    expect(afterDispatch).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: true } });
+
+    const beforeDispatch = setup({ onRequest: (q, init) => new Promise<TargetFetchResponse>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(rpc(q.id, { tools })), 60);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+    }) });
+    const beforeReply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 20, mutating: true, payload: request("tools/call") }, targetRelayHandler(beforeDispatch.executor));
+    expect(beforeDispatch.seen.some(({ q }) => q.method === "tools/call")).toBe(false);
+    expect(beforeReply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+
+    const list = setup({ onRequest: (q, init) => new Promise<TargetFetchResponse>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(rpc(q.id, { tools })), 60);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+    }) });
+    const listReply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/list", deadlineMs: 20, mutating: false, payload: request("tools/list") }, targetRelayHandler(list.executor));
+    expect(list.seen.some(({ q }) => q.method === "tools/call")).toBe(false);
+    expect(listReply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+    await new Promise((resolve) => setTimeout(resolve, 320));
+
+    const block = (milliseconds: number) => { const end = Date.now() + milliseconds; while (Date.now() < end) {} };
+    const lateBefore = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 10, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.resetExecutionStarted();
+      block(30);
+      return null;
+    });
+    expect(lateBefore).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+    const lateAfter = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 10, mutating: true, payload: request("tools/call") }, (request, context) => {
+      context?.markExecutionStarted();
+      block(30);
+      return request;
+    });
+    expect(lateAfter).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: true } });
+    const errorBefore = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.resetExecutionStarted();
+      throw new Error("before dispatch");
+    });
+    expect(errorBefore).toMatchObject({ status: "error", error: { code: "handler-error", executionStarted: false } });
+    const errorAfter = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.markExecutionStarted();
+      throw new Error("after dispatch");
+    });
+    expect(errorAfter).toMatchObject({ status: "error", error: { code: "handler-error", executionStarted: true } });
+  });
+
   it("enforces the shorter target deadline under a longer parent and bounds init waiters", async () => {
     let signal: AbortSignal | undefined;
     let initializationStarted!: () => void;
