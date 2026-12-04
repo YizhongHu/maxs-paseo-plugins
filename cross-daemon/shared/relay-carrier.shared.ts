@@ -1,12 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { peerSchema } from "./cross-daemon.shared";
+import { targetCallRequestSchema, targetListRequestSchema } from "./target-registry.shared";
 
 export const RELAY_CARRIER_PROTOCOL_VERSION = 1 as const;
 export const RELAY_CARRIER_CLIENT_VERSION = "0.18.2" as const;
 export const RELAY_CARRIER_DAEMON_VERSION = "0.18.2" as const;
 export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
 export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 256 * 1024;
+// Keep the receiver timer well below Node's signed 32-bit setTimeout limit.
+export const RELAY_CARRIER_MAX_DEADLINE_MS = 120_000;
 
 export const relayCarrierErrorCodes = [
   "malformed",
@@ -16,6 +19,8 @@ export const relayCarrierErrorCodes = [
   "timeout",
   "outcome-unknown",
   "handler-error",
+  "manifest-drift",
+  "unknown-registration",
 ] as const;
 
 const requestId = z.string().regex(/^[0-9a-f-]{36}$/i, "requestId must be a UUID");
@@ -27,7 +32,7 @@ export const relayCarrierRequestSchema = z.object({
   requestId,
   operation: z.string().min(1).max(128),
   // Relative budget avoids comparing clocks belonging to different daemons.
-  deadlineMs: z.number().int().nonnegative(),
+  deadlineMs: z.number().int().nonnegative().max(RELAY_CARRIER_MAX_DEADLINE_MS),
   mutating: z.boolean(),
   payload: z.unknown(),
 });
@@ -67,6 +72,20 @@ export const relayCarrierTestTrigger = defineRpc({
   input: z.object({
     peer: peerSchema,
     payload: z.unknown(),
+  }).strict(),
+  output: z.unknown(),
+});
+
+// Narrow, opt-in real-daemon target qualification hook. It has fixed target names and only
+// exposes the two MCP operations needed by the laptop integration test.
+export const relayCarrierTestTargetTrigger = defineRpc({
+  name: "cross-daemon.test-target-trigger",
+  input: z.object({
+    peer: peerSchema,
+    request: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("tools/list"), request: targetListRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta"]) }) }),
+      z.object({ kind: z.literal("tools/call"), request: targetCallRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta"]) }) }),
+    ]),
   }).strict(),
   output: z.unknown(),
 });

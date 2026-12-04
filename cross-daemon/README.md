@@ -102,10 +102,11 @@ Each request carries protocol version, UUID request ID, operation, a relative de
 mutating flag and payload. Requests and responses are capped at 256 KiB; responses are checked before the
 reply is forwarded.
 Replies echo the request ID and use typed errors for malformed, oversize, version mismatch,
-unavailable, timeout, outcome-unknown and handler failures. A timed-out or lost mutating reply is
-`outcome-unknown` with no automatic retry; reconcile with a later read. This is a transport
-primitive only: target registry, MCP forwarding, injection, remote service integrations and
-installation/reload are out of scope.
+unavailable, timeout, outcome-unknown, handler failures, manifest drift and unknown registrations.
+A timed-out or lost mutating reply is
+`outcome-unknown` with no automatic retry; reconcile with a later read. This layer provides a
+local target registry/executor and bounded MCP forwarding through the generic carrier described
+below. Injection remains future work. Installation/reload remain out of scope.
 
 The real-daemon acceptance check is opt-in so the default suite never starts daemons:
 
@@ -274,6 +275,43 @@ paseo plugin install paseo-cross-daemon
 That installs the npm package. To install from Git instead:
 `paseo plugin install https://github.com/maxwell-01/maxs-paseo-plugins.git:cross-daemon`.
 Update with `paseo plugin update cross-daemon`.
+
+## Laptop MCP targets
+
+The server-side `laptopTargetRegistry` is an in-process registry for named loopback HTTP MCP
+targets. A registration keeps its URL and authorization headers on the laptop; relay requests
+carry only the stable target name, operation and bounded arguments. The executor discovers
+`tools/list`, hashes the tool list as its manifest, and forwards one bounded `tools/list` or
+`tools/call` request. Unknown or disabled names are rejected before target contact. A changed
+manifest is reported as `manifest-drift` and must be rediscovered before calling.
+
+The target client speaks Streamable HTTP: it sends `initialize`, negotiates the supported
+`2025-06-18` protocol version, then sends `notifications/initialized`. It carries an optional
+`Mcp-Session-Id`, sends the negotiated `MCP-Protocol-Version` and required JSON/SSE `Accept`
+headers, validates JSON-RPC IDs/envelopes/statuses, and frames both JSON and SSE replies. A 404
+session expiry reinitializes reads through one serialized, generation-bound session state machine;
+stale 404s cannot retire a replacement session, and discarded response bodies are cancelled. Mutations
+are never retried after their request body is sent. `tools/list` follows cursors for at most 32 pages,
+rejecting cycles or longer pagination as `oversize`. The executor deliberately discovers before each
+call so every mutation is checked against the current manifest and session rather than using a stale
+cached tool list.
+
+The carrier caps request deadlines at 120 seconds (well below Node's timer limit), including the
+caller-side setup timer. One effective deadline and abort signal covers initialization, discovery,
+session recovery, and the target call. Request/response bytes and SSE event count are bounded while
+streaming. A mutating target call that times out, loses its relay reply, fails validation after
+dispatch, or exceeds a response cap remains `outcome-unknown`; it is never retried automatically.
+The registered relay RPC wrapper passes the carrier deadline and abort signal into target execution;
+the target's shorter registration deadline is combined with that parent context. The relay receiver
+cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
+password are the trust gate, as with the existing cross-daemon operations.
+
+The only target-population path in this PR is the off-by-default, test-only hook enabled by
+`PASEO_CROSS_DAEMON_TEST_TARGETS=1` plus its temporary configuration environment variable. It
+registers exactly `test-alpha` and `test-beta` for the isolated real-daemon test; it is not a
+settings or UI path. Production activation still needs a reviewed configuration surface in a
+follow-up slice. The MCP SDK is a devDependency used only by that test server; the plugin runtime
+uses the small handwritten client above.
 
 ## License
 

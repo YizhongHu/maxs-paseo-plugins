@@ -28,8 +28,9 @@ import { installToolProxy } from "./tool-proxy.server";
 import { serveTools } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
-import { relayCarrierRpc, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { relayCarrierRpc, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
+import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor } from "./target-registry.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 
@@ -40,6 +41,7 @@ interface CrossDaemonDependencies {
   cli: PaseoCli;
   ownDaemon(): Promise<DaemonIdentity>;
   relayHandler?: RelayCarrierHandler;
+  targetExecutor?: TargetExecutor;
 }
 
 function startToolServer(
@@ -66,7 +68,7 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
@@ -94,7 +96,18 @@ export function registerCrossDaemon(
         : "00000000-0000-4000-8000-000000000000";
       return relayCarrierErrorReply(requestId, code, "relay carrier version preflight failed");
     }
-    return handleRelayCarrierRequest(input, relayHandler);
+    const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor) : undefined;
+    const handler = targetHandler || relayHandler
+      ? async (request: Parameters<RelayCarrierHandler>[0], context: Parameters<RelayCarrierHandler>[1]) => {
+          if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
+            if (!targetHandler) throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+            return targetHandler(request, context);
+          }
+          if (relayHandler) return relayHandler(request, context);
+          throw new RelayCarrierError("unavailable", "relay operation is unavailable");
+        }
+      : undefined;
+    return handleRelayCarrierRequest(input, handler);
   });
 
   if (process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1") {
@@ -106,6 +119,15 @@ export function registerCrossDaemon(
       }
       testPeer = peerSchema.parse(testPeer ?? peer);
       return createRelayCarrier().call(testPeer, "echo", payload, { deadlineAt: Date.now() + 15_000, mutating: false });
+    });
+  }
+
+  if (process.env.PASEO_CROSS_DAEMON_TEST_TARGETS === "1") {
+    server.handle(relayCarrierTestTargetTrigger, async ({ peer, request }) => {
+      const offer = parseConnectionOfferFromUrl(peer.link);
+      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
+      if (request.kind === "tools/list") return createRemoteTargetClient(createRelayCarrier()).listTools(peer, request.request.target, request.request.expectedManifest);
+      return createRemoteTargetClient(createRelayCarrier()).callTool(peer, request.request.target, request.request.name, request.request.arguments, request.request.expectedManifest);
     });
   }
 
