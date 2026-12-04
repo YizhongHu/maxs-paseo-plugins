@@ -259,6 +259,26 @@ async function invokePlugin(peer: { serverId: string; url: string }, method: str
   }
 }
 
+async function createRealAgent(peer: { serverId: string; url: string }, cwd: string): Promise<{ id: string }> {
+  const offer = parseConnectionOfferFromUrl(peer.url);
+  if (!offer) throw new Error("test pairing offer did not parse");
+  const config: DaemonClientConfig = {
+    url: buildRelayWebSocketUrl({ endpoint: offer.relay.endpoint, useTls: offer.relay.useTls !== false, serverId: offer.serverId, role: "client" }),
+    e2ee: { enabled: true, daemonPublicKeyB64: offer.daemonPublicKeyB64 },
+    clientId: `real-agent-create-${peer.serverId}`,
+    clientType: "cli",
+    reconnect: { enabled: false },
+    webSocketFactory,
+  };
+  const client = new DaemonClient(config);
+  try {
+    await client.connect();
+    return await client.createAgent({ config: { provider: "claude", cwd }, cwd });
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
 async function writeTargets(home: string, targets: unknown[]): Promise<void> {
   const stateDir = resolve(home, "plugin-data", "cross-daemon");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -273,6 +293,14 @@ async function setRelayEnabled(peer: { serverId: string; url: string }, enabled:
   await invokePlugin(peer, "settings.cross-daemon.write", {
     revision: current.revision,
     values: { ...current.values, enabled },
+  });
+}
+
+async function setRemoteTargets(peer: { serverId: string; url: string }, remoteTargets: Array<{ peer: string; target: string }>): Promise<void> {
+  const current = await invokePlugin(peer, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+  await invokePlugin(peer, "settings.cross-daemon.write", {
+    revision: current.revision,
+    values: { ...current.values, remoteTargets },
   });
 }
 
@@ -453,7 +481,7 @@ describe("real isolated-daemon relay carrier", () => {
     const portB = await reservePort();
     await configure(homeA, portA);
     await configure(homeB, portB);
-    await startDaemon(homeA, portA, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig, PASEO_CROSS_DAEMON_TEST_INJECTION: "1" });
+    await startDaemon(homeA, portA);
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
     await installCrossDaemon(homeA);
     await startDaemon(homeB, portB, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
@@ -484,21 +512,29 @@ describe("real isolated-daemon relay carrier", () => {
     await setRelayEnabled(a, true);
     await setRelayEnabled(b, true);
     const registered = { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} };
-    await writeTargets(homeA, [registered]);
-    // Allow the daemon to observe the replacement local file before the production hook runs.
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 5_000));
-    const injection = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown; tools: unknown[] };
-    expect(injection.server).toBeTruthy();
-    expect(injection.tools).toEqual(alpha.tools);
-    const injected = await runInjectedProxy(injection.server, "alpha_echo");
+    const registeredBeta = { name: "test-beta", url: beta.url, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: beta.manifest, tools: beta.tools }, enabled: true, headerRefs: { authorization: "beta-token" } };
+    const registeredDisabled = { name: "test-disabled", url: disabled.url, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: disabled.manifest, tools: disabled.tools }, enabled: false, headerRefs: {} };
+    createTargetHeaderStore(stateDirB, createPasswordSealer(readDaemonSecretKey(homeB)))
+      .write("test-beta", "beta-token", "SYNTHETIC_BETA_AUTH_CANARY");
+    await writeTargets(homeB, [registered, registeredBeta, registeredDisabled]);
+    await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
+    const createdAgent = await createRealAgent(a, homeA);
+    expect(createdAgent.id).toEqual(expect.any(String));
+    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", `target-proxy-remote-${peer.serverId}-test-alpha.cjs`);
+    const injection = { command: process.execPath, args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } };
+    const injected = await runInjectedProxy(injection, "alpha_echo");
     expect(injected.tools).toEqual(alpha.tools);
     expect(injected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
-    await writeTargets(homeA, [{ ...registered, enabled: false }]);
-    const disabledInjection = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown };
-    expect(disabledInjection.server).toBeNull();
-    await writeTargets(homeA, [{ ...registered, manifest: null, enabled: false }]);
-    const unpinned = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown };
-    expect(unpinned.server).toBeNull();
+    await rm(proxyPath, { force: true });
+    await writeTargets(homeB, [{ ...registered, enabled: false }, registeredBeta, registeredDisabled]);
+    const disabledAgent = await createRealAgent(a, homeA);
+    expect(disabledAgent.id).toEqual(expect.any(String));
+    expect(existsSync(proxyPath)).toBe(false);
+    await writeTargets(homeB, [{ ...registered, manifest: null, enabled: false }, registeredBeta, registeredDisabled]);
+    const unpinnedAgent = await createRealAgent(a, homeA);
+    expect(unpinnedAgent.id).toEqual(expect.any(String));
+    expect(existsSync(proxyPath)).toBe(false);
     console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS tools=${injected.tools.length} schemas=exact disabled=no-server unpinned=no-server; exitCode=0`);
     const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta" | "test-disabled", name?: string, value = "through-carrier") => ({
       peer,
