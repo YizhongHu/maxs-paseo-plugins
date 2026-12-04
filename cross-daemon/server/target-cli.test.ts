@@ -50,6 +50,10 @@ function run(args: string[], input?: string): Promise<{ code: number; stdout: st
 async function fakeTarget() {
   let tools: unknown[] = [{ name: "alpha", description: "synthetic", inputSchema: { type: "object" } }];
   const server: Server = createServer(async (request, response) => {
+    if (request.url?.includes("redirect")) {
+      response.writeHead(302, { location: "http://127.0.0.1:1/mcp" }).end();
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     let body: { id?: string; method?: string };
@@ -133,6 +137,16 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
       expect(actual, url).toBe(expected);
     }
     expect(readLocalTargetConfig(s.stateDir).targets).toHaveLength(3);
+  });
+
+  it("refuses HTTP redirects at the discovery boundary", async () => {
+    const s = state();
+    const target = await fakeTarget();
+    onTestFinished(() => target.close());
+    expect((await run(["register", ...common(s), "--name", "redirect", "--url", `${target.url}?redirect=1`])).code).toBe(0);
+    const result = await run(["discover", ...common(s), "--name", "redirect"]);
+    expect(result.code).not.toBe(0);
+    expect(`${result.stdout}${result.stderr}`).not.toContain("127.0.0.1:1");
   });
 
   it("rejects manifest drift between discovery and approval, then pins the fresh manifest", async () => {

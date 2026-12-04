@@ -358,7 +358,9 @@ against a malicious paired peer.
 The package ships `paseo-cross-daemon-target`, a local command that is the only supported writer for
 the registration file and sealed header store. It takes an isolated state directory and key file,
 and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, and `header set|delete`.
-Discovery contacts only loopback HTTP targets and refuses redirects. Approval compares the exact
+Discovery contacts only `http` or `https` targets whose exact host is `localhost`, `127.0.0.1`,
+or `[::1]`; userinfo, aliases such as `127.1`, wildcard addresses, and redirects are refused.
+Approval compares the exact
 manifest shown by discovery with a fresh discovery before pinning it. Header values are read from
 stdin or a file descriptor and are never printed or accepted as command-line arguments.
 
