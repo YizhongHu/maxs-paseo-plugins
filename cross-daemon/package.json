@@ -12,6 +12,9 @@
     "paseo",
     "paseo-plugin"
   ],
+  "bin": {
+    "paseo-cross-daemon-target": "scripts/target-cli.mjs"
+  },
   "files": [
     "paseo-plugin.json",
     "index.client.tsx",
@@ -19,6 +22,7 @@
     "client/",
     "server/",
     "shared/",
+    "scripts/",
     "!**/*.test.ts",
     "!**/*.test-support.ts",
     "README.md",

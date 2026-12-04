@@ -353,6 +353,27 @@ The platform pairing link grants its holder broad daemon control. This local con
 is defense-in-depth against accidental RPC misuse and secret exfiltration; it is not a guarantee
 against a malicious paired peer.
 
+### Local registration command
+
+The package ships `paseo-cross-daemon-target`, a local command that is the only supported writer for
+the registration file and sealed header store. It takes an isolated state directory and key file,
+and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, and `header set|delete`.
+Discovery contacts only loopback HTTP targets and refuses redirects. Approval compares the exact
+manifest shown by discovery with a fresh discovery before pinning it. Header values are read from
+stdin or a file descriptor and are never printed or accepted as command-line arguments.
+
+For example, the following creates a disabled registration and then approves a manifest supplied by
+the local discovery step:
+
+```bash
+paseo-cross-daemon-target register --state-dir ./state --name example-target --url http://127.0.0.1:43123/mcp
+paseo-cross-daemon-target discover --state-dir ./state --name example-target > manifest.json
+paseo-cross-daemon-target approve --state-dir ./state --name example-target --manifest-file manifest.json
+```
+
+The command writes owner-only files atomically and serializes concurrent updates. A pairing-link
+holder has broad daemon control as a platform limit; this local boundary is defense-in-depth.
+
 This example is documentation only and is never contacted by the plugin. The registered relay
 handler accepts only `mcp.tools/list` and `mcp.tools/call`; no plugin or relay RPC can create,
 change, enable, re-pin, or read a registration URL or secret. The MCP SDK remains a

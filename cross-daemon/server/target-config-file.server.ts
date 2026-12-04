@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { targetRegistrationConfigSchema } from "../shared/target-registry.shared";
+import { TARGET_REGISTRY_MAX_TARGETS, targetRegistrationConfigSchema } from "../shared/target-registry.shared";
 import { OwnerOnlyFileError, readOwnerOnlyFile } from "./owner-only-file.server";
 
 export const TARGET_CONFIG_FILE = "targets.json";
@@ -8,7 +8,7 @@ export const TARGET_CONFIG_VERSION = 1 as const;
 
 export const localTargetConfigSchema = z.object({
   version: z.literal(TARGET_CONFIG_VERSION),
-  targets: z.array(targetRegistrationConfigSchema).max(32),
+  targets: z.array(targetRegistrationConfigSchema).max(TARGET_REGISTRY_MAX_TARGETS),
 }).strict();
 export type LocalTargetConfig = z.output<typeof localTargetConfigSchema>;
 

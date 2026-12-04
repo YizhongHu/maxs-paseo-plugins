@@ -1,0 +1,13 @@
+{
+  "protocolVersion": 1,
+  "mcpProtocolVersion": "2025-06-18",
+  "maxNameLength": 128,
+  "maxDeadlineMs": 120000,
+  "maxRequestBytes": 262144,
+  "defaultResponseBytes": 262144,
+  "maxResponseBytes": 4194304,
+  "maxTargets": 32,
+  "loopbackHosts": ["localhost", "127.0.0.1", "[::1]"],
+  "sealPurpose": "paseo-cross-daemon passwords v1",
+  "oversizeHint": "reply too large: page or filter (keys/limit/includeBody=false)"
+}

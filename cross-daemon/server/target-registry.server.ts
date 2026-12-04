@@ -3,10 +3,12 @@ import {
   TARGET_REGISTRY_MAX_REQUEST_BYTES,
   TARGET_REGISTRY_MAX_RESPONSE_BYTES,
   TARGET_REGISTRY_OVERSIZE_HINT,
+  TARGET_REGISTRY_MCP_PROTOCOL_VERSION,
   targetCallRequestSchema,
   targetRegistrationSchema,
   targetRequestSchema,
   targetResponseSchema,
+  isLoopbackHttpUrl,
   type TargetRegistration,
   type TargetRequest,
   type TargetErrorCode,
@@ -14,7 +16,7 @@ import {
 import type { Peer } from "../shared/cross-daemon.shared";
 import { RelayCarrierError, type RelayCarrierHandler, type RelayCarrierHandlerContext } from "./relay-carrier.server";
 
-export const MCP_PROTOCOL_VERSION = "2025-06-18" as const;
+export const MCP_PROTOCOL_VERSION = TARGET_REGISTRY_MCP_PROTOCOL_VERSION;
 const MAX_SSE_EVENTS = 1024;
 const MAX_PAGINATED_TOOL_PAGES = 32;
 
@@ -44,16 +46,6 @@ function bytes(value: unknown): number {
     return new TextEncoder().encode(JSON.stringify(value) ?? "null").byteLength;
   } catch {
     throw new TargetRegistryError("oversize", TARGET_REGISTRY_OVERSIZE_HINT);
-  }
-}
-
-function isLoopbackHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return (url.protocol === "http:" || url.protocol === "https:")
-      && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname);
-  } catch {
-    return false;
   }
 }
 

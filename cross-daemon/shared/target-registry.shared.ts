@@ -1,12 +1,17 @@
 import { z } from "zod";
+import contract from "./target-registry-contract.json";
 
-export const TARGET_REGISTRY_PROTOCOL_VERSION = 1 as const;
-export const TARGET_REGISTRY_MAX_NAME_LENGTH = 128;
-export const TARGET_REGISTRY_MAX_DEADLINE_MS = 120_000;
-export const TARGET_REGISTRY_MAX_REQUEST_BYTES = 256 * 1024;
-export const TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES = 256 * 1024;
-export const TARGET_REGISTRY_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-export const TARGET_REGISTRY_OVERSIZE_HINT = "reply too large: page or filter (keys/limit/includeBody=false)";
+export const TARGET_REGISTRY_PROTOCOL_VERSION = contract.protocolVersion as 1;
+export const TARGET_REGISTRY_MAX_NAME_LENGTH = contract.maxNameLength;
+export const TARGET_REGISTRY_MAX_DEADLINE_MS = contract.maxDeadlineMs;
+export const TARGET_REGISTRY_MAX_REQUEST_BYTES = contract.maxRequestBytes;
+export const TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES = contract.defaultResponseBytes;
+export const TARGET_REGISTRY_MAX_RESPONSE_BYTES = contract.maxResponseBytes;
+export const TARGET_REGISTRY_MAX_TARGETS = contract.maxTargets;
+export const TARGET_REGISTRY_LOOPBACK_HOSTS = contract.loopbackHosts;
+export const TARGET_REGISTRY_OVERSIZE_HINT = contract.oversizeHint;
+export const TARGET_REGISTRY_SEAL_PURPOSE = contract.sealPurpose;
+export const TARGET_REGISTRY_MCP_PROTOCOL_VERSION = contract.mcpProtocolVersion;
 
 export const targetNameSchema = z.string().min(1).max(TARGET_REGISTRY_MAX_NAME_LENGTH).regex(/^[A-Za-z0-9._-]+$/);
 export const targetHeaderReferenceSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/);
@@ -15,15 +20,20 @@ export const targetManifestSchema = z.object({
   tools: z.array(z.json()),
 });
 
-const loopbackHttpUrlSchema = z.string().url().refine((value) => {
+export function isLoopbackHttpUrl(value: string): boolean {
   try {
     const url = new URL(value);
+    const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
+    if (!authority || authority.includes("@")) return false;
+    const rawHost = authority.startsWith("[") ? authority.slice(0, authority.indexOf("]") + 1).toLowerCase() : authority.split(":", 1)[0].toLowerCase();
     return (url.protocol === "http:" || url.protocol === "https:")
-      && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname);
+      && TARGET_REGISTRY_LOOPBACK_HOSTS.includes(rawHost);
   } catch {
     return false;
   }
-}, "target URL must be loopback HTTP");
+}
+
+const loopbackHttpUrlSchema = z.string().url().refine(isLoopbackHttpUrl, "target URL must be loopback HTTP");
 
 export const targetRegistrationConfigSchema = z.object({
   name: targetNameSchema,

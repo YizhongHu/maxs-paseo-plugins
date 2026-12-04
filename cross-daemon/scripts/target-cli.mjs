@@ -1,0 +1,522 @@
+#!/usr/bin/env node
+
+import { createCipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fsyncSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+const contract = JSON.parse(readFileSync(new URL("../shared/target-registry-contract.json", import.meta.url), "utf8"));
+const VERSION = contract.protocolVersion;
+const OWNER_FILE = 0o600;
+const OWNER_DIR = 0o700;
+const MAX_TARGETS = contract.maxTargets;
+const MAX_DEADLINE = contract.maxDeadlineMs;
+const MAX_REQUEST = contract.maxRequestBytes;
+const MAX_RESPONSE = contract.maxResponseBytes;
+const DEFAULT_DEADLINE = 30_000;
+const DEFAULT_RESPONSE = contract.defaultResponseBytes;
+const MCP_VERSION = contract.mcpProtocolVersion;
+const LOCK_NAME = ".target-config.lock";
+const SEAL_PURPOSE = contract.sealPurpose;
+
+class CliError extends Error {}
+
+function fail(message) {
+  throw new CliError(message);
+}
+
+function ensureDir(dir) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: OWNER_DIR });
+    chmodSync(dir, OWNER_DIR);
+  } catch {
+    fail("state directory is unavailable");
+  }
+}
+
+function currentUid() {
+  return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+function checkOwnerStat(stat, label) {
+  if (!stat.isFile() || (stat.mode & 0o777) !== OWNER_FILE || (currentUid() !== undefined && stat.uid !== currentUid())) {
+    fail(`${label} must be an owner-only regular file`);
+  }
+}
+
+function readOwnerJson(file, empty) {
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error?.code === "ENOENT") return empty;
+    fail("local state is unreadable");
+  }
+  try {
+    checkOwnerStat(fstatSync(fd), "local state");
+    let text;
+    try {
+      text = readFileSync(fd, "utf8");
+    } catch {
+      fail("local state is unreadable");
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      fail("local state is invalid");
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function assertWritableTarget(file) {
+  try {
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink()) fail("refusing to write through a symbolic link");
+    checkOwnerStat(stat, "local state");
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    if (error?.code !== "ENOENT") fail("local state is unavailable");
+  }
+}
+
+function writeOwnerJson(file, value) {
+  ensureDir(dirname(file));
+  assertWritableTarget(file);
+  const temp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  let fd;
+  try {
+    fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, OWNER_FILE);
+    fchmodSync(fd, OWNER_FILE);
+    writeFileSync(fd, text, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    // rename replaces a pathname, never follows a symlink. The check makes an existing
+    // symlink an explicit error while the lock prevents cooperating writers from racing.
+    assertWritableTarget(file);
+    renameSync(temp, file);
+    chmodSync(file, OWNER_FILE);
+    const dirFd = openSync(dirname(file), constants.O_RDONLY);
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd);
+    try { unlinkSync(temp); } catch {}
+    if (error instanceof CliError) throw error;
+    fail("local state could not be written");
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withLock(stateDir, action) {
+  ensureDir(stateDir);
+  const lock = join(stateDir, LOCK_NAME);
+  const started = Date.now();
+  let fd;
+  while (true) {
+    try {
+      fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, OWNER_FILE);
+      writeFileSync(fd, `${process.pid}\n`, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      break;
+    } catch (error) {
+      if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
+      if (error?.code !== "EEXIST") fail("state lock is unavailable");
+      try {
+        const lockStat = lstatSync(lock);
+        if (lockStat.isSymbolicLink()) fail("state lock is unsafe");
+        checkOwnerStat(lockStat, "state lock");
+      } catch {}
+      if (Date.now() - started > 15_000) fail("state is busy");
+      await sleep(10);
+    }
+  }
+  try {
+    return await action();
+  } finally {
+    try { unlinkSync(lock); } catch {}
+  }
+}
+
+function isObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function onlyKeys(value, keys) {
+  return isObject(value) && Object.keys(value).every((key) => keys.includes(key));
+}
+
+function validName(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(value)) fail("target name is invalid");
+  return value;
+}
+
+function validReference(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(value)) fail("header reference is invalid");
+  return value;
+}
+
+function validUrl(value) {
+  if (typeof value !== "string") fail("target URL must be loopback HTTP");
+  const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@")) fail("target URL must be loopback HTTP");
+  const rawHost = authority.startsWith("[") ? authority.slice(0, authority.indexOf("]") + 1).toLowerCase() : authority.split(":", 1)[0].toLowerCase();
+  if (!contract.loopbackHosts.includes(rawHost)) fail("target URL must be loopback HTTP");
+  let url;
+  try { url = new URL(value); } catch { fail("target URL must be loopback HTTP"); }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!(["http:", "https:"].includes(url.protocol) && !url.username && !url.password && ["localhost", "127.0.0.1", "::1"].includes(host))) {
+    fail("target URL must be loopback HTTP");
+  }
+  return value;
+}
+
+function validInteger(value, max, fallback) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value <= 0 || value > max) fail("target limit is invalid");
+  return value;
+}
+
+function parseManifest(value) {
+  if (value === null) return null;
+  if (!onlyKeys(value, ["version", "tools"]) || !/^[0-9a-f]{64}$/.test(value.version) || !Array.isArray(value.tools)) fail("manifest is invalid");
+  return { version: value.version, tools: value.tools };
+}
+
+function parseRegistration(value) {
+  if (!onlyKeys(value, ["name", "url", "deadlineMs", "maxRequestBytes", "maxResponseBytes", "manifest", "enabled", "headerRefs"])) fail("target configuration is invalid");
+  const headerRefs = value.headerRefs ?? {};
+  if (!isObject(headerRefs) || Object.entries(headerRefs).some(([header, reference]) => typeof header !== "string" || header.length < 1 || header.length > 128 || !validReference(reference))) fail("target configuration is invalid");
+  const registration = {
+    name: validName(value.name),
+    url: validUrl(value.url),
+    deadlineMs: validInteger(value.deadlineMs, MAX_DEADLINE, DEFAULT_DEADLINE),
+    maxRequestBytes: validInteger(value.maxRequestBytes, MAX_REQUEST, MAX_REQUEST),
+    maxResponseBytes: validInteger(value.maxResponseBytes, MAX_RESPONSE, DEFAULT_RESPONSE),
+    manifest: parseManifest(value.manifest ?? null),
+    enabled: value.enabled ?? false,
+    headerRefs: { ...headerRefs },
+  };
+  if (typeof registration.enabled !== "boolean" || (registration.enabled && registration.manifest === null)) fail("target configuration is invalid");
+  return registration;
+}
+
+function parseConfig(value) {
+  if (!onlyKeys(value, ["version", "targets"]) || value.version !== VERSION || !Array.isArray(value.targets) || value.targets.length > MAX_TARGETS) fail("target configuration is invalid");
+  const targets = value.targets.map(parseRegistration);
+  if (new Set(targets.map(({ name }) => name)).size !== targets.length) fail("target configuration is invalid");
+  return { version: VERSION, targets };
+}
+
+function configPath(stateDir) { return join(stateDir, "targets.json"); }
+function headerPath(stateDir) { return join(stateDir, "target-headers.json"); }
+
+function readConfig(stateDir) {
+  const value = readOwnerJson(configPath(stateDir), { version: VERSION, targets: [] });
+  return parseConfig(value);
+}
+
+function parseHeaders(value) {
+  if (!isObject(value)) fail("header store is invalid");
+  for (const target of Object.values(value)) {
+    if (!isObject(target)) fail("header store is invalid");
+    for (const sealed of Object.values(target)) {
+      if (!onlyKeys(sealed, ["iv", "tag", "data"]) || Object.values(sealed).some((item) => typeof item !== "string" || item.length === 0)) fail("header store is invalid");
+    }
+  }
+  return value;
+}
+
+function readHeaders(stateDir) {
+  return parseHeaders(readOwnerJson(headerPath(stateDir), {}));
+}
+
+function readKey(file) {
+  if (!file) fail("a key file is required for header changes");
+  let value;
+  try { value = JSON.parse(readFileSync(file, "utf8")); } catch { fail("daemon key is unavailable"); }
+  if (!onlyKeys(value, ["v", "secretKeyB64"]) || value.v !== 2 || typeof value.secretKeyB64 !== "string") fail("daemon key is invalid");
+  try {
+    const raw = Buffer.from(value.secretKeyB64, "base64");
+    if (raw.length === 0) fail("daemon key is invalid");
+    return Buffer.from(hkdfSync("sha256", raw, Buffer.alloc(0), SEAL_PURPOSE, 32));
+  } catch { fail("daemon key is invalid"); }
+}
+
+function seal(key, value) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const data = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return { iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") };
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
+  return value;
+}
+
+function manifestFor(tools) {
+  const version = createHash("sha256").update(JSON.stringify(canonical(tools))).digest("hex");
+  return { version, tools };
+}
+
+async function responseJson(response, allowEmpty = false, expectedId) {
+  let bytes;
+  try { bytes = new Uint8Array(await response.arrayBuffer()); } catch { fail("target discovery failed"); }
+  if (bytes.byteLength > MAX_RESPONSE) fail("target discovery response is too large");
+  if (bytes.byteLength === 0 && allowEmpty) return undefined;
+  let value;
+  try { value = JSON.parse(new TextDecoder().decode(bytes)); } catch { fail("target discovery returned invalid MCP data"); }
+  if (!isObject(value) || value.jsonrpc !== "2.0" || (expectedId !== undefined && value.id !== expectedId) || (Object.prototype.hasOwnProperty.call(value, "result") === Object.prototype.hasOwnProperty.call(value, "error"))) fail("target discovery returned invalid MCP data");
+  if (Object.prototype.hasOwnProperty.call(value, "error")) fail("target discovery returned an MCP error");
+  return value.result;
+}
+
+async function discoverTarget(registration, headers) {
+  const resolved = Object.fromEntries(Object.entries(registration.headerRefs).map(([header, reference]) => {
+    const value = headers[registration.name]?.[reference];
+    if (value === undefined) fail("required header secret is missing");
+    return [header, value];
+  }));
+  let session;
+  let id = 0;
+  const request = async (method, params, allowEmpty = false) => {
+    const requestId = method.startsWith("notifications/") ? undefined : `cli-${++id}`;
+    const body = JSON.stringify({ jsonrpc: "2.0", ...(requestId ? { id: requestId } : {}), method, params });
+    if (Buffer.byteLength(body) > MAX_REQUEST) fail("target discovery request is too large");
+    let response;
+    try {
+      response = await fetch(registration.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...resolved, ...(session ? { "mcp-session-id": session } : {}) },
+        body,
+        redirect: "error",
+      });
+    } catch { fail("target discovery failed"); }
+    if (!response.ok && response.status !== 202) fail("target discovery failed");
+    const responseSession = response.headers.get("mcp-session-id");
+    if (responseSession) session = responseSession;
+    return responseJson(response, allowEmpty, requestId);
+  };
+  const initialized = await request("initialize", { protocolVersion: MCP_VERSION, capabilities: {}, clientInfo: { name: "paseo-cross-daemon", version: "0.11.0" } });
+  if (!isObject(initialized) || initialized.protocolVersion !== MCP_VERSION) fail("target discovery returned an unsupported MCP version");
+  await request("notifications/initialized", {}, true);
+  const tools = [];
+  const cursors = new Set();
+  let cursor;
+  for (let page = 0; page < 32; page += 1) {
+    const result = await request("tools/list", cursor ? { cursor } : {});
+    if (!isObject(result) || !Array.isArray(result.tools)) fail("target discovery returned invalid tools");
+    tools.push(...result.tools);
+    if (!result.nextCursor) break;
+    if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) fail("target discovery pagination is invalid");
+    cursors.add(result.nextCursor);
+    cursor = result.nextCursor;
+    if (page === 31) fail("target discovery pagination is too long");
+  }
+  return manifestFor(tools);
+}
+
+function option(args, name, required = false) {
+  const index = args.indexOf(name);
+  if (index < 0) {
+    if (required) fail(`${name} is required`);
+    return undefined;
+  }
+  const value = args[index + 1];
+  if (!value || value.startsWith("--")) fail(`${name} needs a value`);
+  return value;
+}
+
+function has(args, name) { return args.includes(name); }
+
+function numericOption(args, name) {
+  const value = option(args, name);
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) fail(`${name} is invalid`);
+  return parsed;
+}
+
+async function readSecret(args) {
+  const fdText = option(args, "--value-fd");
+  if (fdText !== undefined) {
+    const fd = Number(fdText);
+    if (!Number.isSafeInteger(fd) || fd < 0) fail("--value-fd is invalid");
+    try { return readFileSync(fd, "utf8").replace(/\r?\n$/, ""); } catch { fail("secret input is unavailable"); }
+  }
+  if (!has(args, "--value-stdin")) fail("secret input must be stdin or a file descriptor");
+  try {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/, "");
+  } catch { fail("secret input is unavailable"); }
+}
+
+async function readStdinText() {
+  try {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString("utf8");
+  } catch { fail("input is unavailable"); }
+}
+
+async function readManifest(args) {
+  const file = option(args, "--manifest-file", true);
+  try {
+    const text = file === "-" ? await readStdinText() : readFileSync(file, "utf8");
+    return parseManifest(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    fail("manifest input is invalid");
+  }
+}
+
+function findTarget(config, name) {
+  const target = config.targets.find((candidate) => candidate.name === validName(name));
+  if (!target) fail("target registration is unknown");
+  return target;
+}
+
+function parseCommon(args) {
+  return { stateDir: option(args, "--state-dir", true), keyFile: option(args, "--key-file") };
+}
+
+async function main(argv) {
+  if (argv.length === 0 || has(argv, "--help")) {
+    console.log("usage: paseo-cross-daemon-target <register|discover|approve|enable|disable|remove|header> --state-dir DIR ...");
+    return;
+  }
+  const [command, ...args] = argv;
+  const common = parseCommon(args);
+  const file = configPath(common.stateDir);
+  if (command === "register") {
+    const name = validName(option(args, "--name", true));
+    const url = validUrl(option(args, "--url", true));
+    await withLock(common.stateDir, async () => {
+      const config = readConfig(common.stateDir);
+      if (config.targets.some((target) => target.name === name)) fail("target registration already exists");
+      if (config.targets.length >= MAX_TARGETS) fail("target registration limit reached");
+      const next = parseRegistration({ name, url, deadlineMs: numericOption(args, "--deadline-ms"), maxRequestBytes: numericOption(args, "--max-request-bytes"), maxResponseBytes: numericOption(args, "--max-response-bytes"), manifest: null, enabled: false, headerRefs: {} });
+      writeOwnerJson(file, { version: VERSION, targets: [...config.targets, next] });
+    });
+    console.log(JSON.stringify({ ok: true, name }));
+    return;
+  }
+  if (command === "discover") {
+    const name = validName(option(args, "--name", true));
+    const result = await withLock(common.stateDir, async () => {
+      const config = readConfig(common.stateDir);
+      return discoverTarget(findTarget(config, name), readHeaders(common.stateDir));
+    });
+    console.log(JSON.stringify(result));
+    return;
+  }
+  if (command === "approve") {
+    const name = validName(option(args, "--name", true));
+    const shown = await readManifest(args);
+    const result = await withLock(common.stateDir, async () => {
+      const config = readConfig(common.stateDir);
+      const target = findTarget(config, name);
+      const current = await discoverTarget(target, readHeaders(common.stateDir));
+      if (JSON.stringify(canonical(shown)) !== JSON.stringify(canonical(current))) fail("manifest changed; approval was not applied");
+      const next = config.targets.map((candidate) => candidate.name === name ? { ...candidate, manifest: current, enabled: false } : candidate);
+      writeOwnerJson(file, { version: VERSION, targets: next });
+      return current.version;
+    });
+    console.log(JSON.stringify({ ok: true, name, manifest: result }));
+    return;
+  }
+  if (["enable", "disable", "remove"].includes(command)) {
+    const name = validName(option(args, "--name", true));
+    await withLock(common.stateDir, async () => {
+      const config = readConfig(common.stateDir);
+      const target = findTarget(config, name);
+      let targets;
+      if (command === "remove") targets = config.targets.filter((candidate) => candidate.name !== name);
+      else {
+        if (command === "enable" && target.manifest === null) fail("target must be approved before it can be enabled");
+        targets = config.targets.map((candidate) => candidate.name === name ? { ...candidate, enabled: command === "enable" } : candidate);
+      }
+      writeOwnerJson(file, { version: VERSION, targets });
+      if (command === "remove") {
+        const headers = readHeaders(common.stateDir);
+        delete headers[name];
+        writeOwnerJson(headerPath(common.stateDir), headers);
+      }
+      void target;
+    });
+    console.log(JSON.stringify({ ok: true, name, state: command === "remove" ? "removed" : command === "enable" ? "enabled" : "disabled" }));
+    return;
+  }
+  if (command === "header") {
+    const subcommand = args[0];
+    const name = validName(option(args, "--name", true));
+    const reference = validReference(option(args, "--ref", true));
+    const key = readKey(common.keyFile);
+    if (subcommand === "set") {
+      const header = option(args, "--header", true);
+      if (!/^[^\r\n]{1,128}$/.test(header)) fail("header name is invalid");
+      const secret = await readSecret(args);
+      await withLock(common.stateDir, async () => {
+        const config = readConfig(common.stateDir);
+        const target = findTarget(config, name);
+        const headers = readHeaders(common.stateDir);
+        headers[name] = { ...(headers[name] ?? {}), [reference]: seal(key, secret) };
+        const targets = config.targets.map((candidate) => candidate.name === name ? { ...candidate, headerRefs: { ...candidate.headerRefs, [header]: reference } } : candidate);
+        writeOwnerJson(headerPath(common.stateDir), headers);
+        writeOwnerJson(file, { version: VERSION, targets });
+        void target;
+      });
+      console.log(JSON.stringify({ ok: true, name, reference }));
+      return;
+    }
+    if (subcommand === "delete") {
+      await withLock(common.stateDir, async () => {
+        const config = readConfig(common.stateDir);
+        findTarget(config, name);
+        const headers = readHeaders(common.stateDir);
+        if (headers[name]) {
+          delete headers[name][reference];
+          if (Object.keys(headers[name]).length === 0) delete headers[name];
+        }
+        const targets = config.targets.map((candidate) => candidate.name === name
+          ? { ...candidate, headerRefs: Object.fromEntries(Object.entries(candidate.headerRefs).filter(([, value]) => value !== reference)) }
+          : candidate);
+        writeOwnerJson(headerPath(common.stateDir), headers);
+        writeOwnerJson(file, { version: VERSION, targets });
+      });
+      console.log(JSON.stringify({ ok: true, name, reference, deleted: true }));
+      return;
+    }
+    fail("header command is invalid");
+  }
+  fail("unknown command");
+}
+
+try {
+  await main(process.argv.slice(2));
+} catch (error) {
+  console.error(error instanceof CliError ? `error: ${error.message}` : "error: command failed");
+  process.exitCode = 1;
+}
