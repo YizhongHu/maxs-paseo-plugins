@@ -970,7 +970,7 @@ describe("registered target configuration through the production RPC entrypoint"
     const callStarted = new Promise<void>((resolve) => { resolveCallStarted = resolve; });
     const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
     const manifest = targetManifestVersion(tools);
-    const carrierPeer: Peer = { serverId: "peer-1", name: "peer", link: "https://app.paseo.sh/#offer=eyJ2IjoyLCJzZXJ2ZXJJZCI6InBlZXItMSIsImRhZW1vblB1YmxpY0tleUI2NCI6ImtleSIsInJlbGF5Ijp7ImVuZHBvaW50IjoicmVsYXkudGVzdDo0NDMiLCJ1c2VUbHMiOmZhbHNlfX0" };
+    const carrierPeer: Peer = { serverId: "peer-1", name: "peer", link: tower.link.replace("dG93ZXI", "eyJ2IjoyLCJzZXJ2ZXJJZCI6InBlZXItMSIsImRhZW1vblB1YmxpY0tleUI2NCI6ImtleSIsInJlbGF5Ijp7ImVuZHBvaW50IjoicmVsYXkudGVzdDo0NDMiLCJ1c2VUbHMiOmZhbHNlfX0") };
     let dispatched = 0;
     let releaseReceiver!: () => void;
     const receiverRelease = new Promise<void>((resolve) => { releaseReceiver = resolve; });
