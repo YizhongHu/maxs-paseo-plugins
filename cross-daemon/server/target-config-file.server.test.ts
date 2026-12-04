@@ -26,4 +26,11 @@ describe("owner-only target configuration", () => {
     writeFileSync(file, JSON.stringify({ version: TARGET_CONFIG_VERSION, targets: [{ url: "not-a-loopback-target" }] }), { mode: 0o600 });
     expect(() => readLocalTargetConfig(dir)).toThrowError(TargetConfigFileError);
   });
+
+  it("rejects fields outside the documented format", () => {
+    const dir = makeTempDir("target-config-");
+    const file = targetConfigPath(dir);
+    writeFileSync(file, JSON.stringify({ ...valid, unexpected: true }), { mode: 0o600 });
+    expect(() => readLocalTargetConfig(dir)).toThrowError(TargetConfigFileError);
+  });
 });

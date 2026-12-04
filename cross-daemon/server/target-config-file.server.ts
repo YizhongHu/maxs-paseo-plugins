@@ -9,7 +9,7 @@ export const TARGET_CONFIG_VERSION = 1 as const;
 export const localTargetConfigSchema = z.object({
   version: z.literal(TARGET_CONFIG_VERSION),
   targets: z.array(targetRegistrationConfigSchema).max(32),
-});
+}).strict();
 export type LocalTargetConfig = z.output<typeof localTargetConfigSchema>;
 
 export class TargetConfigFileError extends Error {

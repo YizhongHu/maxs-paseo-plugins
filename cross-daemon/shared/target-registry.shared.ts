@@ -36,7 +36,7 @@ export const targetRegistrationConfigSchema = z.object({
   enabled: z.boolean().default(false),
   // Header names and opaque local references are safe to persist in settings. Values live in the sealed store.
   headerRefs: z.record(z.string().min(1).max(128), targetHeaderReferenceSchema).default({}),
-}).superRefine((registration, context) => {
+}).strict().superRefine((registration, context) => {
   if (registration.enabled && registration.manifest === null) {
     context.addIssue({ code: "custom", path: ["manifest"], message: "an enabled target must have an approved manifest" });
   }
