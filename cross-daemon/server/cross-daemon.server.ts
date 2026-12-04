@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginBeforeRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import {
   crossDaemonSettings,
@@ -26,14 +26,14 @@ import { createStartedAgents } from "./started-agents.server";
 import { createWatchList } from "./watch-list.server";
 import { isPeerAllowed } from "../shared/peer-access.shared";
 import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.server";
-import { installToolProxy } from "./tool-proxy.server";
-import { serveTools } from "./tool-socket.server";
+import { installTargetProxy, installToolProxy } from "./tool-proxy.server";
+import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
-import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { relayCarrierRpc, relayCarrierTestInjectionTrigger, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
-import { targetManifestSchema } from "../shared/target-registry.shared";
+import { targetManifestSchema, type TargetRequest } from "../shared/target-registry.shared";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 
@@ -51,7 +51,7 @@ interface CrossDaemonDependencies {
 function startToolServer(
   stateDir: string,
   { peers, peerPasswords }: PasswordStores,
-  { cli, ownDaemon }: Pick<CrossDaemonDependencies, "cli" | "ownDaemon">,
+  { cli, ownDaemon, targetExecutor, targetCall }: Pick<CrossDaemonDependencies, "cli" | "ownDaemon" | "targetExecutor"> & { targetCall?: TargetCall },
 ) {
   const queue = createMessageQueue(stateDir);
   const watches = createWatchList(stateDir);
@@ -60,14 +60,19 @@ function startToolServer(
   const lifecycle = createAgentLifecycle({ cli, watches, startedAgents: createStartedAgents(stateDir) });
   const tools = createTools({ readPeers, cli, messenger, lifecycle, ownDaemon });
   const socketPath = join(stateDir, "tools.sock");
-  const stopServing = serveTools(socketPath, tools);
+  const stopServing = serveTools(socketPath, tools, targetExecutor, targetCall);
   const stopDelivering = startDeliveryWorker(messenger, DELIVERY_INTERVAL_MS);
   const proxyPath = installToolProxy(stateDir, { socketPath, tools: tools.definitions });
   const stop = () => {
     stopServing();
     stopDelivering();
   };
-  return { launch: { command: process.execPath, proxyPath }, toolNames: tools.definitions.map((tool) => tool.name), stop };
+  return {
+    launch: { command: process.execPath, proxyPath },
+    toolNames: tools.definitions.map((tool) => tool.name),
+    targetProxy: (target: string, targetTools: readonly unknown[]) => installTargetProxy(stateDir, { socketPath, target, tools: targetTools }),
+    stop,
+  };
 }
 
 export function registerCrossDaemon(
@@ -76,8 +81,17 @@ export function registerCrossDaemon(
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
-  const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon }));
   let testPeer: Peer | undefined;
+  let testInjectionPeer: Peer | undefined;
+  const testTargetCall: TargetCall | undefined = process.env.PASEO_CROSS_DAEMON_TEST_INJECTION === "1"
+    ? async (request: TargetRequest) => {
+        if (!testInjectionPeer) throw new Error("injection peer is not configured");
+        if (request.kind !== "tools/call") throw new Error("injection accepts calls only");
+        const remote = createRemoteTargetClient(createRelayCarrier());
+        return await remote.callTool(testInjectionPeer, request.request.target, request.request.name, request.request.arguments) as { result: unknown };
+      }
+    : undefined;
+  const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon, targetExecutor, targetCall: testTargetCall }));
   toolServer.catch((error: unknown) => console.error("cross-daemon: the tool server did not start", error));
   const configuredTargetNames = new Set<string>();
   const syncConfiguredTargets = async (state: Awaited<ReturnType<typeof settings.read>>) => {
@@ -195,15 +209,48 @@ export function registerCrossDaemon(
     });
   }
 
-  // A plugin fault must not stop agents being created: they start without the cross-daemon tools.
-  server.before("agent.create", async ({ request }) => {
+  const prepareAgentRequest = async (request: PluginBeforeRequests["agent.create"]): Promise<PluginBeforeRequests["agent.create"]> => {
     try {
-      const { launch, toolNames } = await toolServer;
-      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames) };
+      const { launch, toolNames, targetProxy } = await toolServer;
+      const state = await settings.read();
+      const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
+      if (targetExecutor && targetRegistry && state.status === "ready") {
+        await syncConfiguredTargets(state);
+        for (const config of state.values.targets) {
+          const registered = targetRegistry.get(config.name);
+          if (!registered?.enabled || !config.manifest) continue;
+          targetServers.push({
+            name: config.name,
+            command: launch.command,
+            proxyPath: targetProxy(config.name, config.manifest.tools),
+            tools: config.manifest.tools,
+          });
+        }
+      }
+      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers) };
     } catch {
       return request;
     }
-  });
+  };
+
+  if (process.env.PASEO_CROSS_DAEMON_TEST_INJECTION === "1") {
+    server.handle(relayCarrierTestInjectionTrigger, async ({ peer, target, provider }) => {
+      const offer = parseConnectionOfferFromUrl(peer.link);
+      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
+      if (testInjectionPeer && (testInjectionPeer.serverId !== peer.serverId || testInjectionPeer.link !== peer.link || testInjectionPeer.password !== peer.password)) {
+        throw new RelayCarrierError("unavailable", "test peer is not the configured paired peer");
+      }
+      testInjectionPeer = peerSchema.parse(testInjectionPeer ?? peer);
+      const state = await settings.read();
+      const manifest = state.status === "ready" ? state.values.targets.find((candidate) => candidate.name === target)?.manifest : null;
+      const prepared = await prepareAgentRequest({ config: { provider, cwd: "/" } });
+      const serverConfig = prepared.config.mcpServers?.[`relay-${target}`];
+      return { server: serverConfig ? JSON.parse(JSON.stringify(serverConfig)) : null, tools: manifest?.tools ?? [] };
+    });
+  }
+
+  // A plugin fault must not stop agents being created: they start without the cross-daemon tools.
+  server.before("agent.create", async ({ request }) => prepareAgentRequest(request));
 
   server.handle(describeDaemon, async (_input, { paseo }) => {
     const { config } = await paseo.config.get();

@@ -9,7 +9,7 @@ const PROXY_FILE = "tool-proxy.cjs";
 // plugin over a local socket, so the tools' logic, and the message queue, live in the long-running
 // plugin process. The daemon evaluates plugin code in memory, so this function is written out as a
 // standalone script and must not reference anything outside itself.
-function toolProxyMain(settings: { socketPath: string; tools: unknown[] }): void {
+function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?: string }): void {
   const net: typeof import("node:net") = require("node:net");
   const readline: typeof import("node:readline") = require("node:readline");
   const callerAgentId = process.env.PASEO_AGENT_ID ?? null;
@@ -71,6 +71,23 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[] }): void
     } else if (message.method === "tools/list") {
       reply({ tools: settings.tools });
     } else if (message.method === "tools/call") {
+      if (settings.target) {
+        const tool = settings.tools.find((candidate) => isRecord(candidate) && candidate.name === params.name);
+        if (!tool) {
+          fail(message.id, -32602, "Unknown tool");
+          return;
+        }
+        const answer = await askPlugin({
+          type: "target-call",
+          target: settings.target,
+          name: params.name,
+          arguments: params.arguments ?? {},
+          callerAgentId,
+        });
+        if (isRecord(answer.result)) reply(answer.result);
+        else reply({ content: [{ type: "text", text: String(answer.error ?? "The target did not return an MCP result") }], isError: true });
+        return;
+      }
       const answer = await askPlugin({
         type: "call",
         name: params.name,
@@ -90,6 +107,21 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[] }): void
 export function installToolProxy(stateDir: string, settings: { socketPath: string; tools: readonly ToolDefinition[] }): string {
   const proxyPath = join(stateDir, PROXY_FILE);
   const source = `(${toolProxyMain.toString()})(${JSON.stringify(settings)});\n`;
+  if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source) return proxyPath;
+  mkdirSync(stateDir, { recursive: true, mode: OWNER_ONLY_DIR });
+  const staging = `${proxyPath}.${process.pid}.tmp`;
+  writeFileSync(staging, source);
+  renameSync(staging, proxyPath);
+  return proxyPath;
+}
+
+export function installTargetProxy(
+  stateDir: string,
+  settings: { socketPath: string; target: string; tools: readonly unknown[] },
+): string {
+  const safeName = settings.target.replace(/[^A-Za-z0-9._-]/g, "_");
+  const proxyPath = join(stateDir, `target-proxy-${safeName}.cjs`);
+  const source = `(${toolProxyMain.toString()})(${JSON.stringify({ ...settings, tools: [...settings.tools] })});\n`;
   if (existsSync(proxyPath) && readFileSync(proxyPath, "utf8") === source) return proxyPath;
   mkdirSync(stateDir, { recursive: true, mode: OWNER_ONLY_DIR });
   const staging = `${proxyPath}.${process.pid}.tmp`;

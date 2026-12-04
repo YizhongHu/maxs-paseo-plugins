@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeTempDir } from "./temp-dir.test-support";
-import { installToolProxy } from "./tool-proxy.server";
+import { installTargetProxy, installToolProxy } from "./tool-proxy.server";
 import { serveTools } from "./tool-socket.server";
 import type { Tools } from "./tools.server";
 
@@ -71,6 +71,32 @@ describe("tool proxy started by an agent", () => {
     const call = await proxy.request("tools/call", { name: "echo", arguments: {} });
     expect(call.result.isError).toBe(true);
     expect(call.result.content[0].text).toContain("cross-daemon plugin is not running");
+  });
+
+  it("lists an approved registration's exact tools and forwards only those calls", async () => {
+    const dir = makeTempDir("cd-");
+    const socketPath = join(dir, "tools.sock");
+    const tools = [
+      { name: "lookup", description: "Read", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    ];
+    const calls: unknown[] = [];
+    stops.push(serveTools(socketPath, echoTools, {
+      execute: async (request) => {
+        calls.push(request);
+        return { manifest: "0".repeat(64), result: { content: [{ type: "text", text: "approved" }] } };
+      },
+      discover: async () => ({ manifest: "0".repeat(64), tools }),
+    }));
+    const proxy = startProxy(installTargetProxy(dir, { socketPath, target: "approved", tools }), "agent-7");
+    stops.push(() => proxy.child.kill());
+
+    await expect(proxy.request("tools/list")).resolves.toMatchObject({ result: { tools } });
+    await expect(proxy.request("tools/call", { name: "lookup", arguments: { id: "x" } }))
+      .resolves.toMatchObject({ result: { content: [{ text: "approved" }] } });
+    await expect(proxy.request("tools/call", { name: "not-listed", arguments: {} }))
+      .resolves.toMatchObject({ error: { code: -32602 } });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" } } });
   });
 
   it("answers a line that is not JSON with a parse error instead of dying", async () => {

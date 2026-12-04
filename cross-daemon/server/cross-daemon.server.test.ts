@@ -777,12 +777,64 @@ describe("registered target configuration through the production RPC entrypoint"
     return { plugin, seenHeaders };
   }
 
+  it("keeps the injection qualification hook absent unless explicitly enabled", async () => {
+    const previous = process.env.PASEO_CROSS_DAEMON_TEST_INJECTION;
+    delete process.env.PASEO_CROSS_DAEMON_TEST_INJECTION;
+    try {
+      vi.resetModules();
+      const { plugin } = configuredPlugin(configTarget({ enabled: true }));
+      await expect(plugin.call("cross-daemon.test-injection-trigger", { peer: tower, target: "test-alpha", provider: "claude" })).rejects.toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_CROSS_DAEMON_TEST_INJECTION;
+      else process.env.PASEO_CROSS_DAEMON_TEST_INJECTION = previous;
+    }
+  });
+
   it("fails closed through registerCrossDaemon for a disabled registration before target contact", async () => {
     vi.resetModules();
     const { plugin, seenHeaders } = configuredPlugin(configTarget());
     await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
       .resolves.toMatchObject({ status: "error", error: { code: "unknown-registration" } });
     expect(seenHeaders).toHaveLength(0);
+  });
+
+  it("injects enabled registrations through the production agent.create entrypoint", async () => {
+    vi.resetModules();
+    const tools = [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: { value: { type: "string" } } } }];
+    const target = configTarget({ enabled: true, manifest: { version: targetManifestVersion(tools), tools } });
+    const { plugin } = configuredPlugin(target);
+    for (const provider of ["claude", "codex", "opencode", "claude-c3e7b5a52dde", "codex-fcf50c3caa72", "antigravity"]) {
+      const created = await plugin.createAgent({ provider, cwd: "/repo" }) as { config: { mcpServers?: Record<string, { args?: string[] }> } };
+      const config = created.config;
+      expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
+      expect(config.mcpServers?.["relay-example-target"]?.args?.[0]).toContain("target-proxy-example-target.cjs");
+    }
+    const unsupported = await plugin.createAgent({ provider: "unsupported-provider", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(unsupported.config.mcpServers?.["relay-example-target"]).toBeUndefined();
+    const proxySource = readFileSync(join(plugin.stateDir, "target-proxy-example-target.cjs"), "utf8");
+    expect(proxySource).toContain('"name":"echo"');
+    expect(proxySource).toContain('"inputSchema"');
+    expect(proxySource).not.toContain(target.url);
+  });
+
+  it("does not inject a disabled registration through the production agent.create entrypoint", async () => {
+    vi.resetModules();
+    const { plugin } = configuredPlugin(configTarget());
+    const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    const config = created.config;
+    expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
+    expect(config.mcpServers?.["relay-example-target"]).toBeUndefined();
+  });
+
+  it("injects multiple enabled registrations without collapsing their tool surfaces", async () => {
+    vi.resetModules();
+    const first = configTarget({ enabled: true });
+    const second = configTarget({ name: "second", enabled: true });
+    const { plugin } = configuredPlugin(first);
+    await plugin.switchTo(ready({ enabled: true, targets: [first, second] }));
+    const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.["relay-example-target"]).toBeDefined();
+    expect(created.config.mcpServers?.["relay-second"]).toBeDefined();
   });
 
   it("keeps header values sealed while the registered production path uses them locally", async () => {
