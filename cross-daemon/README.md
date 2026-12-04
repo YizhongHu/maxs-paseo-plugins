@@ -358,6 +358,23 @@ handler accepts only `mcp.tools/list` and `mcp.tools/call`; no plugin or relay R
 change, enable, re-pin, or read a registration URL or secret. The MCP SDK remains a
 devDependency used only by the isolated test server; the plugin runtime uses the handwritten client.
 
+## Remote MCP targets
+
+On a caller daemon, the `remoteTargets` setting selects entries by peer name or server ID and
+registration name. It contains names only; links, URLs, headers and secrets remain in the daemon's
+local stores. At agent creation, each selected entry discovers its approved manifest through the
+production relay carrier in parallel with a 2.5-second total bound. A reachable peer refreshes the
+owner-only cached manifest; an unreachable peer can reuse its last approved tools and schemas, with
+calls returning a typed unavailable error until the peer returns. A first-time unreachable entry
+gets no server and a visible warning.
+
+Each injected server forwards `tools/list` and `tools/call` through the carrier with the manifest
+version it was built from. Re-pinning, disabling or removing the provider registration invalidates
+older servers, and a manifest mismatch fails closed. Switching the caller or provider off removes
+new injection and refuses running proxy requests; a mutation already dispatched during switch-off is
+reported as outcome-unknown. The receiver trusts pairing and relay password possession; it cannot
+authenticate the originating caller separately.
+
 ## License
 
 MIT.
