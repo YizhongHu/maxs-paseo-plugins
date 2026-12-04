@@ -17,7 +17,8 @@ import { createTargetHeaderStore } from "./target-header-store.server";
 import { TARGET_CONFIG_FILE, TARGET_CONFIG_VERSION } from "./target-config-file.server";
 import { writePrivateJson } from "./private-json.server";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
-import { remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
+import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
+import { REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -1008,6 +1009,8 @@ describe("registered target configuration through the production RPC entrypoint"
     const cache = JSON.parse(readFileSync(cachePath, "utf8")) as { version: number; entries: Array<{ manifest: { version: string; tools: unknown[] } }> };
     cache.entries[0].manifest.tools = [{ name: "forged", inputSchema: { type: "object" } }];
     writePrivateJson(cachePath, cache);
+    expect(readRemoteTargetManifests(first.plugin.stateDir)).toEqual([]);
+    expect(JSON.parse(readFileSync(cachePath, "utf8")).entries).toEqual([]);
     const unavailable: RemoteTargetClient = {
       listTools: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
       callTool: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
@@ -1015,6 +1018,52 @@ describe("registered target configuration through the production RPC entrypoint"
     const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
     const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+  });
+
+  it("rejects invalid peer names in selectors and persisted manifests at load time", async () => {
+    expect(() => crossDaemonSettings.schema.parse({ enabled: true, remoteTargets: [{ peer: "bad/name", target: "example-target" }] })).toThrow();
+    const stateDir = join(makeTempDir("cd-invalid-cache-"), "cross-daemon");
+    mkdirSync(stateDir, { recursive: true });
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    writePrivateJson(remoteTargetManifestsPath(stateDir), {
+      version: 1,
+      entries: [{ key: remoteTargetKey("bad/name", "example-target"), peer: "bad/name", target: "example-target", manifest: { version: targetManifestVersion(tools), tools } }],
+    });
+    expect(readRemoteTargetManifests(stateDir)).toEqual([]);
+  });
+
+  it("bounds a stalled remote discovery before agent launch", async () => {
+    vi.useFakeTimers();
+    try {
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const stalled: RemoteTargetClient = {
+        listTools: async () => new Promise(() => {}),
+        callTool: async () => { throw new RelayCarrierError("unavailable", "unavailable"); },
+      };
+      const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], stalled);
+      const creating = plugin.createAgent({ provider: "claude", cwd: "/repo" }) as Promise<{ config: { mcpServers?: Record<string, unknown> } }>;
+      await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BUDGET_MS);
+      const created = await creating;
+      expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+      expect(warning.mock.calls.flat().join("\n")).toContain("discovery failed; no server was injected");
+      warning.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a visible warning and injects no server when a remote target is never pinned", async () => {
+    vi.resetModules();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const neverPinned: RemoteTargetClient = {
+      listTools: async () => { throw new RelayCarrierError("unknown-registration", "unknown-registration"); },
+      callTool: async () => { throw new RelayCarrierError("unknown-registration", "unknown-registration"); },
+    };
+    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], neverPinned);
+    const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(warning.mock.calls.flat().join("\n")).toContain("remote target example-target is no longer approved");
+    warning.mockRestore();
   });
 
   it("injects multiple peer registrations without collapsing their tool surfaces", async () => {

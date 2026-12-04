@@ -25,7 +25,7 @@ import { createStartedAgents } from "./started-agents.server";
 import { createWatchList } from "./watch-list.server";
 import { isPeerAllowed } from "../shared/peer-access.shared";
 import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.server";
-import { installTargetProxy, installToolProxy } from "./tool-proxy.server";
+import { installTargetProxy, installToolProxy, isToolProxyReady } from "./tool-proxy.server";
 import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
@@ -34,16 +34,28 @@ import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { targetManifestSchema, targetResponseSchema } from "../shared/target-registry.shared";
 import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
-import { isRemoteTargetManifestValid, readRemoteTargetManifests, remoteTargetKey, writeRemoteTargetManifests, type RemoteTargetManifest } from "./remote-target-manifests.server";
+import { isRemoteTargetManifestValid, readRemoteTargetManifests, remoteTargetKey, remoteTargetPairFromKey, remoteTargetPairKey, writeRemoteTargetManifests, type RemoteTargetManifest } from "./remote-target-manifests.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
-const REMOTE_TARGET_DISCOVERY_BUDGET_MS = 2_500;
+export const REMOTE_TARGET_DISCOVERY_BUDGET_MS = 2_500;
 
 function remoteTargetManifest(value: unknown): RemoteTargetManifest["manifest"] | undefined {
   const response = targetResponseSchema.safeParse(value);
   if (!response.success || typeof response.data.result !== "object" || response.data.result === null || !Array.isArray(Reflect.get(response.data.result, "tools"))) return undefined;
   const manifest = targetManifestSchema.safeParse({ version: response.data.manifest, tools: Reflect.get(response.data.result, "tools") });
   return manifest.success ? manifest.data : undefined;
+}
+
+async function withDiscoveryBudget<T>(promise: Promise<T>, budget: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RelayCarrierError("timeout", "remote target discovery deadline expired", undefined, undefined, false)), budget);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 interface CrossDaemonDependencies {
@@ -99,8 +111,8 @@ export function registerCrossDaemon(
     remoteTargetAbort.abort();
     remoteTargetAbort = new AbortController();
   };
-  const remoteTargetIsSelected = (settingsState: CrossDaemonSettings, key: string, binding: { peer?: Peer; peerSelector: string; target: string }) => {
-    const selection = settingsState.remoteTargets.find((candidate) => remoteTargetKey(candidate.peer, candidate.target) === key);
+  const remoteTargetIsSelected = (settingsState: CrossDaemonSettings, pairKey: string, binding: { peer?: Peer; peerSelector: string; target: string }) => {
+    const selection = settingsState.remoteTargets.find((candidate) => remoteTargetPairKey(candidate.peer, candidate.target) === pairKey);
     return selection !== undefined
       && selection.peer === binding.peerSelector
       && (binding.peer === undefined || isPeerAllowed(settingsState, binding.peer.serverId, "outbound"));
@@ -112,9 +124,11 @@ export function registerCrossDaemon(
       if (switchedOn === null) {
         throw new RelayCarrierError("unavailable", "remote target forwarding is unavailable", undefined, undefined, false);
       }
-      const binding = remoteTargetBindings.get(request.request.target);
-      if (!binding || !isRemoteTargetManifestValid({ key: request.request.target, peer: binding.peerSelector, target: binding.target, manifest: binding.manifest })
-        || !remoteTargetIsSelected(switchedOn, request.request.target, binding)) {
+      const pair = remoteTargetPairFromKey(request.request.target);
+      const pairKey = pair ? remoteTargetPairKey(pair[0], pair[1]) : undefined;
+      const binding = pairKey ? remoteTargetBindings.get(pairKey) : undefined;
+      if (!pairKey || !binding || !isRemoteTargetManifestValid({ key: request.request.target, peer: binding.peerSelector, target: binding.target, manifest: binding.manifest })
+        || !remoteTargetIsSelected(switchedOn, pairKey, binding)) {
         throw new RelayCarrierError("unknown-registration", "remote target is unknown or disabled", undefined, undefined, false);
       }
       if (request.request.expectedManifest && request.request.expectedManifest !== binding.manifest.version) {
@@ -209,7 +223,10 @@ export function registerCrossDaemon(
       try {
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) throw new RelayCarrierError("timeout", "remote target discovery deadline expired", undefined, undefined, false);
-        const discovered = remoteTargetManifest(await (remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier(), remaining)).listTools(peer, selection.target));
+        const discovered = remoteTargetManifest(await withDiscoveryBudget(
+          (remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier(), remaining)).listTools(peer, selection.target),
+          remaining,
+        ));
         if (!discovered) throw new RelayCarrierError("unavailable", "remote target discovery reply was invalid", undefined, undefined, false);
         return { key, peer: selection.peer, target: selection.target, manifest: discovered };
       } catch (error) {
@@ -229,7 +246,7 @@ export function registerCrossDaemon(
     invalidateRemoteTargets();
     for (const entry of valid) {
       const peer = peers.find((candidate) => candidate.serverId === entry.peer || candidate.name === entry.peer);
-      remoteTargetBindings.set(entry.key, { peer, peerSelector: entry.peer, target: entry.target, manifest: entry.manifest });
+      remoteTargetBindings.set(remoteTargetPairKey(entry.peer, entry.target), { peer, peerSelector: entry.peer, target: entry.target, manifest: entry.manifest });
     }
     writeRemoteTargetManifests(dir, valid);
     return valid;
@@ -358,10 +375,12 @@ export function registerCrossDaemon(
       const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
       const manifests = await refreshRemoteTargets();
       for (const entry of manifests) {
+        const proxyPath = targetProxy(entry.key, entry.manifest.tools, entry.manifest.version);
+        if (!isToolProxyReady(proxyPath)) continue;
         targetServers.push({
           name: entry.key,
           command: launch.command,
-          proxyPath: targetProxy(entry.key, entry.manifest.tools, entry.manifest.version),
+          proxyPath,
           tools: entry.manifest.tools,
         });
       }
