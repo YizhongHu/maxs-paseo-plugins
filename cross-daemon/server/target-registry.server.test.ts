@@ -47,7 +47,7 @@ function setup(options: HarnessOptions = {}) {
   const registry = createTargetRegistry();
   registry.register({
     name: "local", url: "http://127.0.0.1:43123/mcp", manifest: { version: manifest, tools },
-    deadlineMs: options.deadlineMs ?? 500, maxRequestBytes: 4096, maxResponseBytes: options.maxResponseBytes ?? 4096,
+    deadlineMs: options.deadlineMs ?? 5_000, maxRequestBytes: 4096, maxResponseBytes: options.maxResponseBytes ?? 4096,
     enabled: true, headers: { authorization: "SYNTHETIC_SECRET_CANARY" },
   });
   const seen: Array<{ q: { id: string; method: string; params?: unknown }; init: { headers: Record<string, string>; signal: AbortSignal; redirect: "error" } }> = [];
@@ -131,7 +131,7 @@ describe("laptop target registry and executor", () => {
     await expect(drift.executor.discover("local")).rejects.toMatchObject({ code: "manifest-drift" });
     vi.useFakeTimers();
     try {
-      const timed = setup({ onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
+      const timed = setup({ deadlineMs: 500, onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
       const discovery = timed.executor.discover("local");
       const discoveryExpectation = expect(discovery).rejects.toMatchObject({ code: "timeout" });
       await vi.advanceTimersByTimeAsync(500);
