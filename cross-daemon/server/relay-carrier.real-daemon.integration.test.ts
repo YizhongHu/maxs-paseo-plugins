@@ -481,7 +481,7 @@ describe("real isolated-daemon relay carrier", () => {
     const portB = await reservePort();
     await configure(homeA, portA);
     await configure(homeB, portB);
-    await startDaemon(homeA, portA);
+    await startDaemon(homeA, portA, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
     await installCrossDaemon(homeA);
     await startDaemon(homeB, portB, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
