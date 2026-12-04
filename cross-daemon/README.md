@@ -376,7 +376,8 @@ paseo-cross-daemon-target approve --state-dir ./state --name example-target --ma
 The command writes owner-only files atomically and serializes concurrent updates. A pairing-link
 holder has broad daemon control as a platform limit; this local boundary is defense-in-depth.
 
-After adding the package with `paseo plugin add npm:paseo-cross-daemon@0.11.0`, create a disabled
+After adding the package with `paseo plugin add npm:paseo-cross-daemon` (or a release that includes
+the target CLI), create a disabled
 example registration in an isolated state directory:
 
 ```bash
