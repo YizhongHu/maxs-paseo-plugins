@@ -154,7 +154,7 @@ describe("laptop target registry and executor", () => {
       { label: "connection drop", onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools }) : Promise.reject(new Error("socket closed")) },
     ];
     for (const testCase of cases) {
-      const h = setup({ onRequest: testCase.onRequest });
+      const h = setup({ deadlineMs: 500, onRequest: testCase.onRequest });
       await expect(h.executor.execute(request("tools/call"))).rejects.toMatchObject({ code: "outcome-unknown" });
     }
     const definite = setup({ onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools }) : rpc(q.id, undefined) });
