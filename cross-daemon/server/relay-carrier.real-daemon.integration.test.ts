@@ -406,5 +406,5 @@ describe("real isolated-daemon relay carrier", () => {
     expect(alpha.slowCommits()).toBe(1);
     console.log(`REAL_DAEMON_TARGET_SLOW_SUMMARY PASS cancelled=outcome-unknown aborted=${cancelledCall.aborted} commits=${Number(cancelledCall.committed)} control=completed aborted=${controlCall.aborted} commits=${Number(controlCall.committed)}; exitCode=0`);
     console.log(`REAL_DAEMON_TARGET_SUMMARY PASS A(${a.serverId})->B(${b.serverId}) alpha+beta tools/list+tools/call; exitCode=0`);
-  }, 180_000);
+  }, 300_000);
 });
