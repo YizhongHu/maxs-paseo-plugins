@@ -137,6 +137,7 @@ export interface RelayCarrierCallOptions {
   requestId?: string;
   deadlineAt: number;
   mutating: boolean;
+  signal?: AbortSignal;
 }
 
 export interface RelayCarrierHandler {
@@ -339,15 +340,25 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         requestId,
         callOptions.mutating && dispatched ? "timeout" : undefined,
       );
+      const cancelledError = () => new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId, undefined, dispatched);
       const awaitWithinDeadline = async <T>(promise: Promise<T>, budget: number): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(expiredError()), budget);
         });
+        const cancelled = callOptions.signal
+          ? new Promise<never>((_, reject) => {
+              onAbort = () => reject(cancelledError());
+              if (callOptions.signal!.aborted) onAbort();
+              else callOptions.signal!.addEventListener("abort", onAbort, { once: true });
+            })
+          : undefined;
         try {
-          return await Promise.race([promise, timeout]);
+          return await Promise.race(cancelled ? [promise, timeout, cancelled] : [promise, timeout]);
         } finally {
           if (timer) clearTimeout(timer);
+          if (onAbort) callOptions.signal?.removeEventListener("abort", onAbort);
         }
       };
       try {
@@ -385,33 +396,25 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         if (remaining() <= 0) throw expiredError();
         dispatched = true;
         const replyPromise = client.invokePluginRpc(peerPluginId, "cross-daemon.relay", request);
-        let timer: ReturnType<typeof setTimeout> | undefined;
         const responseBudget = remaining();
         if (responseBudget <= 0) throw expiredError();
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(expiredError()), responseBudget);
-        });
-        try {
-          const raw = await Promise.race([replyPromise, timeout]);
-          if (remaining() <= 0) throw expiredError();
-          const reply = relayCarrierReplySchema.safeParse(raw);
-          if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
-          assertReplySize(reply.data);
-          if (reply.data.status === "error") {
-            const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
-            throw new RelayCarrierError(
-              reply.data.error.code,
-              oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
-              requestId,
-              oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
-              reply.data.error.executionStarted,
-            );
-          }
-          if (remaining() <= 0) throw expiredError();
-          return reply.data.payload;
-        } finally {
-          if (timer) clearTimeout(timer);
+        const raw = await awaitWithinDeadline(replyPromise, responseBudget);
+        if (remaining() <= 0) throw expiredError();
+        const reply = relayCarrierReplySchema.safeParse(raw);
+        if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
+        assertReplySize(reply.data);
+        if (reply.data.status === "error") {
+          const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
+          throw new RelayCarrierError(
+            reply.data.error.code,
+            oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
+            requestId,
+            oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
+            reply.data.error.executionStarted,
+          );
         }
+        if (remaining() <= 0) throw expiredError();
+        return reply.data.payload;
       } catch (error) {
         const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId);
         const provenPreDispatch = failure.executionStarted === false;

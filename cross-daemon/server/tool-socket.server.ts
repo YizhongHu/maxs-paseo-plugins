@@ -10,11 +10,13 @@ import type { TargetRequest } from "../shared/target-registry.shared";
 export const TOOL_SOCKET_MAX_BODY_BYTES = 256 * 1024;
 export const TOOL_SOCKET_MAX_REPLY_BYTES = 4 * 1024 * 1024 + 64 * 1024;
 export const TOOL_SOCKET_READ_TIMEOUT_MS = 30_000;
+export const TOOL_SOCKET_CONNECTION_LIFETIME_MS = 120_000;
 
 export interface ToolSocketOptions {
   maxBodyBytes?: number;
   maxReplyBytes?: number;
   readTimeoutMs?: number;
+  connectionLifetimeMs?: number;
 }
 
 const toolCallSchema = z.object({
@@ -40,9 +42,9 @@ const targetListSchema = z.object({
 });
 const targetSocketRequestSchema = z.discriminatedUnion("type", [targetCallSchema, targetListSchema]);
 
-export type TargetCall = (request: TargetRequest, callerAgentId: string | null) => Promise<{ manifest: string; result: unknown }>;
+export type TargetCall = (request: TargetRequest, callerAgentId: string | null, signal: AbortSignal) => Promise<{ manifest: string; result: unknown }>;
 
-async function answer(tools: Tools, targetExecutor: TargetExecutor | undefined, targetCall: TargetCall | undefined, body: string): Promise<unknown> {
+async function answer(tools: Tools, targetExecutor: TargetExecutor | undefined, targetCall: TargetCall | undefined, body: string, signal: AbortSignal): Promise<unknown> {
   const parsed = JSON.parse(body) as unknown;
   const targetRequest = targetSocketRequestSchema.safeParse(parsed);
   if (targetRequest.success) {
@@ -52,7 +54,7 @@ async function answer(tools: Tools, targetExecutor: TargetExecutor | undefined, 
         ? { kind: "tools/list" as const, request: { target: targetRequest.data.target, ...(targetRequest.data.expectedManifest ? { expectedManifest: targetRequest.data.expectedManifest } : {}) } }
         : { kind: "tools/call" as const, request: { target: targetRequest.data.target, name: targetRequest.data.name, arguments: targetRequest.data.arguments, ...(targetRequest.data.expectedManifest ? { expectedManifest: targetRequest.data.expectedManifest } : {}) } };
       const result = targetCall
-        ? await targetCall(request, targetRequest.data.callerAgentId)
+        ? await targetCall(request, targetRequest.data.callerAgentId, signal)
         : await targetExecutor!.execute(request);
       return { manifest: result.manifest, result: result.result };
     } catch (error) {
@@ -80,6 +82,7 @@ export function serveTools(socketPath: string, tools: Tools, targetExecutor?: Ta
   const maxBodyBytes = options.maxBodyBytes ?? TOOL_SOCKET_MAX_BODY_BYTES;
   const maxReplyBytes = options.maxReplyBytes ?? TOOL_SOCKET_MAX_REPLY_BYTES;
   const readTimeoutMs = options.readTimeoutMs ?? TOOL_SOCKET_READ_TIMEOUT_MS;
+  const connectionLifetimeMs = options.connectionLifetimeMs ?? TOOL_SOCKET_CONNECTION_LIFETIME_MS;
   const sockets = new Set<Socket>();
   mkdirSync(dirname(socketPath), { recursive: true, mode: OWNER_ONLY_DIR });
   rmSync(socketPath, { force: true });
@@ -89,20 +92,25 @@ export function serveTools(socketPath: string, tools: Tools, targetExecutor?: Ta
     let bodyBytes = 0;
     let rejected = false;
     let replied = false;
-    socket.setEncoding("utf8");
-    socket.setTimeout(readTimeoutMs, () => {
-      if (replied) return;
+    const requestAbort = new AbortController();
+    let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
+    const reject = (message: string) => {
+      if (rejected) return;
       rejected = true;
       replied = true;
-      socket.end(encodeReply({ error: "Tool request timed out" }, maxReplyBytes));
+      requestAbort.abort();
+      socket.end(encodeReply({ error: message }, maxReplyBytes), () => socket.destroy());
+    };
+    socket.setEncoding("utf8");
+    socket.setTimeout(readTimeoutMs, () => {
+      reject("Tool request timed out");
     });
+    lifetimeTimer = setTimeout(() => reject("Tool request lifetime exceeded"), connectionLifetimeMs);
     socket.on("data", (chunk) => {
       if (rejected || replied) return;
       const chunkBytes = Buffer.byteLength(chunk, "utf8");
       if (bodyBytes + chunkBytes > maxBodyBytes) {
-        rejected = true;
-        replied = true;
-        socket.end(encodeReply({ error: "Tool request exceeds size limit" }, maxReplyBytes));
+        reject("Tool request exceeds size limit");
         return;
       }
       bodyBytes += chunkBytes;
@@ -112,12 +120,19 @@ export function serveTools(socketPath: string, tools: Tools, targetExecutor?: Ta
       if (rejected || replied) return;
       replied = true;
       socket.setTimeout(0);
-      answer(tools, targetExecutor, targetCall, body)
+      answer(tools, targetExecutor, targetCall, body, requestAbort.signal)
         .catch((error: unknown) => ({ error: `Unreadable tool request: ${String(error)}` }))
-        .then((reply) => socket.end(encodeReply(reply, maxReplyBytes)));
+        .then((reply) => {
+          if (lifetimeTimer) clearTimeout(lifetimeTimer);
+          if (!rejected) socket.end(encodeReply(reply, maxReplyBytes));
+        });
     });
     socket.on("error", (error) => console.warn("cross-daemon: tool connection failed", error));
-    socket.on("close", () => sockets.delete(socket));
+    socket.on("close", () => {
+      if (lifetimeTimer) clearTimeout(lifetimeTimer);
+      requestAbort.abort();
+      sockets.delete(socket);
+    });
   });
   server.on("error", (error) => console.error("cross-daemon: the tool socket failed", error));
   server.listen(socketPath, () => chmodSync(socketPath, OWNER_ONLY_FILE));
