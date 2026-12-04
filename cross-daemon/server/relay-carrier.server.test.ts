@@ -236,6 +236,97 @@ describe("relay carrier", () => {
     expect(dispatched).toBe(0);
   });
 
+  it("checks cancellation at every dispatch boundary and preserves outcome-unknown after dispatch", async () => {
+    const replyFor = (input: unknown) => ({
+      status: "ok" as const,
+      protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
+      requestId: (input as { requestId: string }).requestId,
+      payload: "ok",
+    });
+
+    {
+      const controller = new AbortController();
+      controller.abort();
+      let created = 0;
+      const carrier = createRelayCarrier({
+        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientFactory: { create: () => { created += 1; throw new Error("pre-aborted call created a client"); } },
+      });
+      await expect(carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal }))
+        .rejects.toMatchObject({ code: "unavailable", executionStarted: false });
+      expect(created).toBe(0);
+    }
+
+    {
+      const controller = new AbortController();
+      let releaseConnect!: () => void;
+      let connectEntered!: () => void;
+      const connectStarted = new Promise<void>((resolve) => { connectEntered = resolve; });
+      let dispatched = 0;
+      const carrier = createRelayCarrier({
+        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientFactory: { create: () => ({
+          connect: async () => { connectEntered(); await new Promise<void>((resolve) => { releaseConnect = resolve; }); },
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          invokePluginRpc: async () => { dispatched += 1; return null; },
+        }) },
+      });
+      const call = carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal });
+      await connectStarted;
+      controller.abort();
+      releaseConnect();
+      await expect(call).rejects.toMatchObject({ code: "unavailable", executionStarted: false });
+      expect(dispatched).toBe(0);
+    }
+
+    {
+      const controller = new AbortController();
+      let dispatchStarted!: () => void;
+      const dispatchedPromise = new Promise<void>((resolve) => { dispatchStarted = resolve; });
+      let dispatched = 0;
+      let releaseReply!: () => void;
+      const reply = new Promise<unknown>((resolve) => { releaseReply = () => resolve("late"); });
+      const carrier = createRelayCarrier({
+        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientFactory: { create: () => ({
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          invokePluginRpc: async () => { dispatched += 1; dispatchStarted(); return reply; },
+        }) },
+      });
+      const call = carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal });
+      await dispatchedPromise;
+      controller.abort();
+      await expect(call).rejects.toMatchObject({ code: "outcome-unknown", executionStarted: true });
+      expect(dispatched).toBe(1);
+      releaseReply();
+    }
+
+    {
+      const controller = new AbortController();
+      let dispatched = 0;
+      const carrier = createRelayCarrier({
+        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientFactory: { create: () => ({
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          invokePluginRpc: async (_plugin, _method, input) => {
+            dispatched += 1;
+            const reply = replyFor(input) as { status: "ok"; protocolVersion: number; requestId: string; payload: unknown };
+            Object.defineProperty(reply, "payload", { get: () => { controller.abort(); return "ok"; } });
+            return reply;
+          },
+        }) },
+      });
+      await expect(carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal }))
+        .resolves.toBe("ok");
+      expect(dispatched).toBe(1);
+    }
+  });
+
   it("enforces the receiver-local relative budget while the handler runs", async () => {
     const reply = await handleRelayCarrierRequest({
       protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,

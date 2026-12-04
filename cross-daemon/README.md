@@ -303,6 +303,10 @@ caller-side setup timer. One effective deadline and abort signal covers initiali
 session recovery, and the target call. Request/response bytes and SSE event count are bounded while
 streaming. A mutating target call that times out, loses its relay reply, fails validation after
 dispatch, or exceeds a response cap remains `outcome-unknown`; it is never retried automatically.
+Cancellation has three explicit boundaries: before dispatch it sends zero requests and returns a
+typed disabled/cancelled error with `executionStarted=false`; after dispatch but before a complete,
+validated reply it returns `outcome-unknown`; after a complete, validated reply it returns that real
+result even if cancellation is observed immediately afterward.
 The registered relay RPC wrapper passes the carrier deadline and abort signal into target execution;
 the target's shorter registration deadline is combined with that parent context. The relay receiver
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay

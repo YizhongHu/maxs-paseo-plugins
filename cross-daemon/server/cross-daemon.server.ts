@@ -375,14 +375,21 @@ export function registerCrossDaemon(
       const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
       const manifests = await refreshRemoteTargets();
       for (const entry of manifests) {
-        const proxyPath = targetProxy(entry.key, entry.manifest.tools, entry.manifest.version);
-        if (!isToolProxyReady(proxyPath)) continue;
-        targetServers.push({
-          name: entry.key,
-          command: launch.command,
-          proxyPath,
-          tools: entry.manifest.tools,
-        });
+        try {
+          const proxyPath = targetProxy(entry.key, entry.manifest.tools, entry.manifest.version);
+          if (!isToolProxyReady(proxyPath)) {
+            console.warn(`cross-daemon: remote target ${entry.target} proxy was not ready; no server was injected`);
+            continue;
+          }
+          targetServers.push({
+            name: entry.key,
+            command: launch.command,
+            proxyPath,
+            tools: entry.manifest.tools,
+          });
+        } catch {
+          console.warn(`cross-daemon: remote target ${entry.target} proxy installation failed; no server was injected`);
+        }
       }
       return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers, providerMetadata) };
     } catch {
