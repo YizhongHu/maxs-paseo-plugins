@@ -108,6 +108,19 @@ describe("laptop target registry and executor", () => {
     expect(h.seen.length).toBe(beforeMissing);
   });
 
+  it("performs the final generation check immediately before a call send", async () => {
+    const h = setup();
+    await expect(h.executor.execute(request("tools/list"))).resolves.toMatchObject({ manifest, result: { tools } });
+    h.seen.length = 0;
+    let checks = 0;
+    h.registry.setBeforeDispatch(() => {
+      if (++checks === 2) queueMicrotask(() => queueMicrotask(() => h.registry.register({ ...h.registry.get("local")!, enabled: false })));
+    });
+    await expect(h.executor.execute(request("tools/call"))).rejects.toMatchObject({ code: "unknown-registration" });
+    expect(h.seen.map(({ q }) => q.method)).toEqual(["tools/list"]);
+    expect(h.registry.get("local")?.enabled).toBe(false);
+  });
+
   it("requires loopback URLs and maps target failures without leaking details", () => {
     expect(() => createTargetRegistry().register({ ...setup().registry.get("local")!, url: "https://example.test/SYNTHETIC_SECRET_CANARY" }))
       .toThrowError(TargetRegistryError);

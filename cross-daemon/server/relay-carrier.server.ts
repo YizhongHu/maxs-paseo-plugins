@@ -109,6 +109,17 @@ export function createHostDaemonClient(config: DaemonClientConfig, load: DaemonC
   };
 }
 
+// Test and local host integrations that already hold a pairing offer may use the same direct
+// DaemonClient path as the host, without wrapping the call in the target relay carrier.
+export function createPeerDaemonClient(peer: Peer): RelayCarrierClient {
+  return createHostDaemonClient({
+    ...peerConnectionConfig(peer),
+    clientId: `cross-daemon-direct-${randomUUID()}`,
+    clientType: "cli",
+    reconnect: { enabled: false },
+  });
+}
+
 const defaultClientFactory: RelayCarrierClientFactory = {
   create: createHostDaemonClient,
 };

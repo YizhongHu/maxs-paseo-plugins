@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "n
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { settingsRpc } from "@getpaseo/plugin";
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../shared/cross-daemon.shared";
@@ -24,7 +25,7 @@ const relayPeer: Peer = { serverId: "peer-1", name: "isolated-peer", link: "http
 const testDaemonKey = randomBytes(32);
 
 type State = PluginSettingsState<typeof crossDaemonSettings.schema>;
-const ready = (values: Partial<CrossDaemonSettings>, revision = "r1"): State => ({
+const ready = (values: Partial<CrossDaemonSettings>, revision = "r1"): Extract<State, { status: "ready" }> => ({
   status: "ready",
   revision,
   values: crossDaemonSettings.schema.parse(values),
@@ -56,13 +57,33 @@ function startPlugin(
   const hooks = new Map<string, (input: { request: unknown }) => unknown>();
   const context = { paseo: { config: { get: async () => ({ config: { relay: { enabled: relayEnabled } } }) } } as unknown as PaseoApi };
   const server = {
-    registerSettings: () => ({
-      read: async () => state,
-      subscribe: (listener: (next: State) => void) => {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-    }),
+    registerSettings: () => {
+      const contracts = settingsRpc(crossDaemonSettings.id);
+      handlers.set(contracts.read.name, async () => state);
+      handlers.set(contracts.write.name, async (input: unknown) => {
+        const parsed = contracts.write.input.parse(input);
+        if (parsed.revision !== state.revision) return { status: "conflict", error: "settings changed" };
+        const next = ready(parsed.values as Partial<CrossDaemonSettings>, "settings-written");
+        state = next;
+        await Promise.all([...listeners].map((listener) => listener(next)));
+        return { status: "saved", revision: next.revision, values: next.values };
+      });
+      handlers.set(contracts.reset.name, async (input: unknown) => {
+        const parsed = contracts.reset.input.parse(input);
+        if (parsed.revision !== state.revision) return { status: "conflict", error: "settings changed" };
+        const next = ready({}, "settings-reset");
+        state = next;
+        await Promise.all([...listeners].map((listener) => listener(next)));
+        return { status: "saved", revision: next.revision, values: next.values };
+      });
+      return {
+        read: async () => state,
+        subscribe: (listener: (next: State) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+    },
     handle: (contract: { name: string }, handler: (input: unknown, ctx: unknown) => unknown) =>
       handlers.set(contract.name, (input) => handler(input, context)),
     registerProvider: () => {},
@@ -765,7 +786,7 @@ describe("registered target configuration through the production RPC entrypoint"
     payload,
   });
 
-  function configuredPlugin(target: TargetRegistrationConfig, responseTools = configTools, responseText = "", beforeRequest?: (method: string) => void | Promise<void>) {
+  function configuredPlugin(target: TargetRegistrationConfig, responseTools = configTools, responseText = "", beforeRequest?: (method: string) => void | Promise<void>, headerMode: "valid" | "missing" | "removed" | "wrong-key" = "valid") {
     const registry = createTargetRegistry([{
       name: target.name, url: target.url, manifest: target.manifest ?? { version: configManifest, tools: configTools },
       deadlineMs: target.deadlineMs, maxRequestBytes: target.maxRequestBytes, maxResponseBytes: target.maxResponseBytes, enabled: true, headers: {},
@@ -786,11 +807,17 @@ describe("registered target configuration through the production RPC entrypoint"
     const plugin = startPlugin(ready({ enabled: true }), [], undefined, true, testDaemonKey, executor, registerCrossDaemon, {}, registry, (stateDir) => {
       writePrivateJson(join(stateDir, TARGET_CONFIG_FILE), { version: TARGET_CONFIG_VERSION, targets: [target] });
       for (const [header, reference] of Object.entries(target.headerRefs)) {
-        createTargetHeaderStore(stateDir, createPasswordSealer(testDaemonKey)).write(target.name, reference, `SYNTHETIC_SECRET_CANARY-${header}`);
+        if (headerMode === "valid") createTargetHeaderStore(stateDir, createPasswordSealer(testDaemonKey)).write(target.name, reference, `SYNTHETIC_SECRET_CANARY-${header}`);
+        if (headerMode === "removed") {
+          const store = createTargetHeaderStore(stateDir, createPasswordSealer(testDaemonKey));
+          store.write(target.name, reference, `SYNTHETIC_SECRET_CANARY-${header}`);
+          store.write(target.name, reference, null);
+        }
+        if (headerMode === "wrong-key") createTargetHeaderStore(stateDir, createPasswordSealer(randomBytes(32))).write(target.name, reference, `SYNTHETIC_SECRET_CANARY-${header}`);
       }
     });
     const setTarget = (next: TargetRegistrationConfig) => writePrivateJson(join(plugin.stateDir, TARGET_CONFIG_FILE), { version: TARGET_CONFIG_VERSION, targets: [next] });
-    return { plugin, seenHeaders, seenRequests, setTarget };
+    return { plugin, seenHeaders, seenRequests, setTarget, executor };
   }
 
   it("fails closed through registerCrossDaemon for a disabled registration before target contact", async () => {
@@ -818,6 +845,23 @@ describe("registered target configuration through the production RPC entrypoint"
     expect("targets" in parsed).toBe(false);
     expect(plugin.hasRpc("cross-daemon.target-discover")).toBe(false);
     expect(plugin.hasRpc("cross-daemon.target-set-header")).toBe(false);
+  });
+
+  it("uses the actual settings RPCs without changing the local target file", async () => {
+    const configured = configuredPlugin(configTarget());
+    await configured.plugin.settle();
+    const before = filesIn(configured.plugin.stateDir);
+    const initial = await configured.plugin.call("settings.cross-daemon.read");
+    const written = await configured.plugin.call("settings.cross-daemon.write", {
+      revision: (initial as { revision: string }).revision,
+      values: { ...(initial as { values: CrossDaemonSettings }).values, targets: [configTarget({ url: "http://127.0.0.1:43124/mcp" })] },
+    });
+    const afterWrite = await configured.plugin.call("settings.cross-daemon.read");
+    expect(written).toMatchObject({ status: "saved" });
+    expect("targets" in (afterWrite as { values: Record<string, unknown> }).values).toBe(false);
+    expect(filesIn(configured.plugin.stateDir)).toBe(before);
+    const reset = await configured.plugin.call("settings.cross-daemon.reset", { revision: (afterWrite as { revision: string }).revision });
+    expect(reset).toMatchObject({ status: "saved" });
   });
 
   it("requires the approved manifest pin through registerCrossDaemon when the target changes", async () => {
@@ -873,6 +917,20 @@ describe("registered target configuration through the production RPC entrypoint"
   it("rejects an out-of-range response cap while loading registration settings", () => {
     vi.resetModules();
     expect(() => configTarget({ maxResponseBytes: TARGET_REGISTRY_MAX_RESPONSE_BYTES + 1 })).toThrow();
+  });
+
+  it("fails closed through the registered handler and loader for missing, removed, and wrong-key secrets", async () => {
+    for (const headerMode of ["missing", "removed", "wrong-key"] as const) {
+      vi.resetModules();
+      const configured = configuredPlugin(configTarget({ enabled: true, headerRefs: { authorization: "example-token" } }), configTools, "", undefined, headerMode);
+      await expect(configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
+        .resolves.toMatchObject({ status: "error", error: { code: "unknown-registration" } });
+      await expect(configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true)))
+        .resolves.toMatchObject({ status: "error", error: { code: "unknown-registration" } });
+      await expect(configured.executor.discover("example-target", undefined, { allowDisabled: true, verifyManifest: false }))
+        .rejects.toMatchObject({ code: "unknown-registration" });
+      expect(configured.seenRequests).toHaveLength(0);
+    }
   });
 
   it("rechecks the registration after discovery before dispatching a call", async () => {

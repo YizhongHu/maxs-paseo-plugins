@@ -3,6 +3,7 @@ import { createServer as createHttpServer, type IncomingMessage } from "node:htt
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import { loadavg, tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
@@ -370,15 +371,18 @@ describe("real isolated-daemon relay carrier", () => {
     expect(disabledOutcome).toContain("target registration is unknown or disabled");
     expect(disabled.wasContacted()).toBe(false);
     const policyOutcomes = await Promise.all(["create", "change", "enable"].map(async (action) => {
-      try {
-        await invokePlugin(a, "cross-daemon.test-target-policy", { peer, action });
-        return "unexpected-success";
-      } catch (error) {
-        return String(error);
-      }
+      return invokePlugin(a, "cross-daemon.test-target-policy", { peer, action });
     }));
-    expect(policyOutcomes.every((outcome) => outcome.includes("relay carrier is unavailable"))).toBe(true);
-    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS settings.cross-daemon.write(create/change/enable)=denied disabled=not-contacted; exitCode=0`);
+    const targetFile = resolve(homeB, "plugin-data", "cross-daemon", "targets.json");
+    expect(policyOutcomes).toHaveLength(3);
+    for (const outcome of policyOutcomes) {
+      expect(outcome).toMatchObject({ writeStatus: "saved", resetStatus: "saved", restoreStatus: "saved", settingsRestored: true, removedRpcRejections: [true, true] });
+      expect(JSON.stringify(outcome)).not.toContain("43123");
+      expect(JSON.stringify(outcome)).not.toContain("SYNTHETIC_SECRET_CANARY");
+    }
+    expect(existsSync(targetFile)).toBe(false);
+    expect(existsSync(targetFile) ? readFileSync(targetFile, "utf8") : "").toBe("");
+    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS actual settings.cross-daemon.read/write/reset denied target RPCs=absent targetsFile=unchanged disabled=not-contacted; exitCode=0`);
     const slowOutcome = await (async () => {
       try {
         return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow"))) };

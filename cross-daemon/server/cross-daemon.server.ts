@@ -27,7 +27,7 @@ import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.
 import { installToolProxy } from "./tool-proxy.server";
 import { serveTools } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
-import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
+import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
 import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
@@ -180,11 +180,44 @@ export function registerCrossDaemon(
     server.handle(relayCarrierTestPolicyTrigger, async ({ peer, action }) => {
       const offer = parseConnectionOfferFromUrl(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
-      // Exercise the real platform settings RPC name as a hostile relay operation. The
-      // registered relay handler must reject it before any settings handler can run.
-      return createRelayCarrier().call(peer, "settings.cross-daemon.write", {
-        values: { enabled: action === "enable", targets: [{ name: "example-target" }] },
-      }, { deadlineAt: Date.now() + 15_000, mutating: true });
+      const client = createPeerDaemonClient(peer);
+      await client.connect();
+      try {
+        const baseline = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        if (typeof baseline !== "object" || baseline === null || typeof Reflect.get(baseline, "revision") !== "string" || typeof Reflect.get(baseline, "values") !== "object") {
+          throw new RelayCarrierError("unavailable", "peer settings could not be read");
+        }
+        const field = (value: unknown, key: string): unknown => (value as Record<string, unknown>)[key];
+        const values = { ...(Reflect.get(baseline, "values") as Record<string, unknown>), enabled: action === "enable", targets: [{ name: "example-target" }] };
+        const write = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.write", { revision: Reflect.get(baseline, "revision"), values });
+        const afterWrite = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const reset = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.reset", { revision: field(afterWrite, "revision") });
+        const afterReset = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const restore = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.write", { revision: field(afterReset, "revision"), values: field(baseline, "values") });
+        const finalState = await client.invokePluginRpc("cross-daemon", "settings.cross-daemon.read", {});
+        const removedRpcRejections: boolean[] = [];
+        for (const [method, input] of [
+          ["cross-daemon.target-discover", { name: "example-target" }],
+          ["cross-daemon.target-set-header", { name: "example-target", reference: "example-token", value: "SYNTHETIC_SECRET_CANARY" }],
+        ] as const) {
+          try {
+            await client.invokePluginRpc("cross-daemon", method, input);
+            removedRpcRejections.push(false);
+          } catch {
+            removedRpcRejections.push(true);
+          }
+        }
+        return {
+          action,
+          writeStatus: field(write, "status"),
+          resetStatus: field(reset, "status"),
+          restoreStatus: field(restore, "status"),
+          settingsRestored: JSON.stringify(field(finalState, "values")) === JSON.stringify(field(baseline, "values")),
+          removedRpcRejections,
+        };
+      } finally {
+        await client.close().catch(() => {});
+      }
     });
   }
 

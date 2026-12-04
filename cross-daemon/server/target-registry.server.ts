@@ -413,11 +413,10 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
   };
 
   const headersFingerprint = (headers: Record<string, string>): string => JSON.stringify(Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)));
-  const assertCurrent = async (name: string, snapshot: TargetSnapshot, context: TargetExecutionContext): Promise<void> => {
+  const refreshCurrent = async (name: string, context: TargetExecutionContext): Promise<void> => {
     assertDeadline(context);
     await options.registry.beforeDispatch(name);
     assertDeadline(context);
-    if (!options.registry.isCurrent(name, snapshot.generation)) throw safeTargetError("unknown-registration");
   };
 
   const requestTarget = async (
@@ -448,7 +447,10 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     requestController.signal.addEventListener("abort", forwardAbort, { once: true });
     let response: TargetFetchResponse | undefined;
     try {
-      await assertCurrent(target.name, snapshot, context);
+      await refreshCurrent(target.name, context);
+      // This synchronous check is deliberately adjacent to fetch: a disable after the request is
+      // sent cannot recall it, so a mutating result after that point is outcome-unknown.
+      if (!options.registry.isCurrent(target.name, snapshot.generation)) throw safeTargetError("unknown-registration");
       phase.dispatched = true;
       response = await fetchTarget(target.url, { method: "POST", headers, body, signal: requestSignal.signal, redirect: "error" });
       if (response.status === 404 && method !== "initialize") {
