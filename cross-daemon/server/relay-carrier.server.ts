@@ -382,13 +382,12 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
           assertReplySize(reply.data);
           if (reply.data.status === "error") {
+            const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
             throw new RelayCarrierError(
               reply.data.error.code,
-              reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT
-                ? RELAY_CARRIER_OVERSIZE_HINT
-                : safeMessage(reply.data.error.code),
+              oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
               requestId,
-              reply.data.error.executionStarted ? reply.data.error.code : undefined,
+              oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
               reply.data.error.executionStarted,
             );
           }
@@ -400,8 +399,9 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       } catch (error) {
         const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId);
         const provenPreDispatch = failure.executionStarted === false;
+        const causeCode = failure.causeCode ?? failure.code;
         const finalFailure = callOptions.mutating && dispatched && !provenPreDispatch
-          ? new RelayCarrierError("outcome-unknown", safeMessage("outcome-unknown"), requestId, failure.code)
+          ? new RelayCarrierError("outcome-unknown", causeCode === "oversize" ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage("outcome-unknown"), requestId, causeCode, true)
           : new RelayCarrierError(failure.code, safeMessage(failure.code), requestId, failure.causeCode);
         log(`${finalFailure.code} request ${requestId}`);
         throw finalFailure;

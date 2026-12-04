@@ -58,7 +58,7 @@ export const targetRegistrationSchema = z.object({
   maxRequestBytes: z.number().int().positive().max(TARGET_REGISTRY_MAX_REQUEST_BYTES).default(TARGET_REGISTRY_MAX_REQUEST_BYTES),
   maxResponseBytes: z.number().int().positive().max(TARGET_REGISTRY_MAX_RESPONSE_BYTES).default(TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES),
   enabled: z.boolean().default(true),
-  // Kept in the laptop-local registry and never included in a relay payload.
+  // Kept in the local registry and never included in a relay payload.
   headers: z.record(z.string(), z.string()).default({}),
 });
 export type TargetRegistration = z.output<typeof targetRegistrationSchema>;

@@ -94,6 +94,20 @@ describe("laptop target registry and executor", () => {
     expect(h.seen).toHaveLength(0);
   });
 
+  it("allows explicitly requested discovery for a disabled target, but not for missing credentials or removal", async () => {
+    const h = setup();
+    h.registry.register({ ...h.registry.get("local")!, name: "disabled", enabled: false });
+    await expect(h.executor.discover("disabled", undefined, { allowDisabled: true })).resolves.toEqual({ manifest, tools });
+    expect(h.seen.length).toBeGreaterThan(0);
+
+    const beforeMissing = h.seen.length;
+    h.registry.register({ ...h.registry.get("local")!, name: "missing-secret", enabled: false }, { discoveryAllowed: false });
+    await expect(h.executor.discover("missing-secret", undefined, { allowDisabled: true })).rejects.toMatchObject({ code: "unknown-registration" });
+    h.registry.remove("local");
+    await expect(h.executor.discover("local", undefined, { allowDisabled: true })).rejects.toMatchObject({ code: "unknown-registration" });
+    expect(h.seen.length).toBe(beforeMissing);
+  });
+
   it("requires loopback URLs and maps target failures without leaking details", () => {
     expect(() => createTargetRegistry().register({ ...setup().registry.get("local")!, url: "https://example.test/SYNTHETIC_SECRET_CANARY" }))
       .toThrowError(TargetRegistryError);
@@ -259,6 +273,24 @@ describe("laptop target registry and executor", () => {
     const reply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 1000, mutating: true, payload: request("tools/call") }, targetRelayHandler(h.executor));
     expect(writes).toBe(1);
     expect(reply).toMatchObject({ status: "error", error: { code: "outcome-unknown", executionStarted: true } });
+  });
+
+  it("preserves the sanitized oversize hint through the caller-facing carrier error", async () => {
+    let sends = 0;
+    const h = setup({ maxResponseBytes: 280, onRequest: (q) => q.method === "tools/list"
+      ? rpc(q.id, { tools })
+      : (sends += 1, rpc(q.id, { content: [{ type: "text", text: "x".repeat(155) }] })) });
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientFactory: { create: () => ({
+        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(h.executor)),
+      }) },
+    });
+    const relayPeer = { serverId: "peer-1", name: "peer", link: "https://relay.test/peer", password: "test-only-password" };
+    await expect(carrier.call(relayPeer, "mcp.tools/call", request("tools/call"), { deadlineAt: Date.now() + 1000, mutating: true }))
+      .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)" });
+    expect(sends).toBe(1);
   });
 
   it("accepts stateless targets, serializes initialization, and reinitializes on JSON-RPC 404 expiry", async () => {

@@ -12,8 +12,6 @@ import {
   setOwnPassword,
   setPeerPassword,
   setPeers,
-  discoverTarget,
-  setTargetHeader,
 } from "../shared/cross-daemon.shared";
 import { withCrossDaemonTools } from "./agent-injection.server";
 import { createAgentLifecycle } from "./agent-lifecycle.server";
@@ -33,7 +31,7 @@ import { assertLocalRelayCarrierVersion, handleRelayCarrierRequest, relayCarrier
 import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
-import { targetManifestSchema } from "../shared/target-registry.shared";
+import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 
@@ -80,9 +78,19 @@ export function registerCrossDaemon(
   let testPeer: Peer | undefined;
   toolServer.catch((error: unknown) => console.error("cross-daemon: the tool server did not start", error));
   const configuredTargetNames = new Set<string>();
-  const syncConfiguredTargets = async (state: Awaited<ReturnType<typeof settings.read>>) => {
+  const syncConfiguredTargets = async () => {
     if (!targetRegistry) return;
-    const configs = state.status === "ready" ? state.values.targets : [];
+    let configs: Awaited<ReturnType<typeof readLocalTargetConfig>>["targets"];
+    try {
+      configs = (await readLocalTargetConfig(await stateDir)).targets;
+    } catch (error) {
+      if (error instanceof TargetConfigFileError) {
+        for (const name of configuredTargetNames) targetRegistry.remove(name);
+        configuredTargetNames.clear();
+        throw error;
+      }
+      throw error;
+    }
     const headers = (await stores).targetHeaders;
     const configured = new Set(configs.map((config) => config.name));
     for (const name of configuredTargetNames) {
@@ -95,7 +103,7 @@ export function registerCrossDaemon(
         .flatMap(([header, reference]) => storedHeaders[reference] === undefined ? [] : [[header, storedHeaders[reference]] as const]));
       const missingHeader = Object.values(config.headerRefs).some((reference) => storedHeaders[reference] === undefined);
       const manifest = config.manifest ?? { version: "0".repeat(64), tools: [] };
-      targetRegistry.register({
+      const target = {
         name: config.name,
         url: config.url,
         manifest,
@@ -104,11 +112,16 @@ export function registerCrossDaemon(
         maxResponseBytes: config.maxResponseBytes,
         enabled: config.enabled && config.manifest !== null && !missingHeader,
         headers: resolvedHeaders,
-      });
+      };
+      const existing = targetRegistry.snapshot(config.name);
+      if (!existing || existing.discoveryAllowed !== !missingHeader || JSON.stringify(existing.target) !== JSON.stringify(target)) {
+        targetRegistry.register(target, { discoveryAllowed: !missingHeader });
+      }
       configuredTargetNames.add(config.name);
     }
   };
-  const refreshConfiguredTargets = () => settings.read().then(syncConfiguredTargets);
+  const refreshConfiguredTargets = () => syncConfiguredTargets();
+  targetRegistry?.setBeforeDispatch(refreshConfiguredTargets);
   const dropPeersNotAllowed = async () => {
     const { peers } = await stores;
     const switchedOnValues = switchedOnSettings(await settings.read());
@@ -143,30 +156,6 @@ export function registerCrossDaemon(
         }
       : undefined;
     return handleRelayCarrierRequest(input, handler);
-  });
-
-  // Discovery is laptop-local. It may inspect a disabled/unapproved registration, while the
-  // relay path above only reaches targetRelayHandler, which requires an enabled registration.
-  server.handle(discoverTarget, async ({ name }) => {
-    if (!targetExecutor || !targetRegistry) throw new RelayCarrierError("unavailable", "target configuration is unavailable");
-    const state = await settings.read();
-    if (state.status !== "ready" || !state.values.targets.some((target) => target.name === name)) {
-      throw new RelayCarrierError("unknown-registration", "target registration is unknown or disabled");
-    }
-    await syncConfiguredTargets(state);
-    const discovered = await targetExecutor.discover(name, undefined, { allowDisabled: true, verifyManifest: false });
-    return { manifest: targetManifestSchema.parse({ version: discovered.manifest, tools: discovered.tools }) };
-  });
-
-  // Header values enter only this local RPC and are sealed before returning. The relay handler
-  // does not dispatch this method, so a remote call cannot mutate settings or the sealed store.
-  server.handle(setTargetHeader, async ({ name, reference, value }) => {
-    const state = await settings.read();
-    const target = state.status === "ready" ? state.values.targets.find((candidate) => candidate.name === name) : undefined;
-    if (!target || !Object.values(target.headerRefs).includes(reference)) throw new RelayCarrierError("unknown-registration", "target header reference is unknown");
-    (await stores).targetHeaders.write(name, reference, value);
-    await syncConfiguredTargets(state);
-    return { stored: value !== null };
   });
 
   if (process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1") {
@@ -266,7 +255,6 @@ export function registerCrossDaemon(
   refreshConfiguredTargets().catch((error: unknown) => console.error("cross-daemon: could not load target registrations", error));
   const unsubscribe = settings.subscribe(async (state) => {
     await dropPeersNotAllowed();
-    await syncConfiguredTargets(state);
   });
   return async () => {
     unsubscribe();

@@ -43,6 +43,6 @@ describe("withPeerAccess", () => {
 
 describe("cross-daemon settings", () => {
   it("reads a document saved before per-peer access as allowing every peer", () => {
-    expect(crossDaemonSettings.schema.parse({ enabled: true })).toEqual({ enabled: true, defaultPeerAccess: "allowed", peerAccess: {}, targets: [] });
+    expect(crossDaemonSettings.schema.parse({ enabled: true })).toEqual({ enabled: true, defaultPeerAccess: "allowed", peerAccess: {} });
   });
 });

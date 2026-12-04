@@ -278,7 +278,7 @@ That installs the npm package. To install from Git instead:
 `paseo plugin install https://github.com/maxwell-01/maxs-paseo-plugins.git:cross-daemon`.
 Update with `paseo plugin update cross-daemon`.
 
-## Laptop MCP targets
+## Local MCP targets
 
 The server-side `laptopTargetRegistry` is an in-process registry for named loopback HTTP MCP
 targets. A registration keeps its URL and authorization headers on the laptop; relay requests
@@ -308,13 +308,20 @@ the target's shorter registration deadline is combined with that parent context.
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
 password are the trust gate, as with the existing cross-daemon operations.
 
-The production population path is host-scoped `cross-daemon` settings. Each typed registration has
-a stable name, loopback HTTP URL, deadline and byte limits, an optional approved manifest pin, an
-`enabled` flag defaulting to `false`, and `headerRefs`. Header references name values in the sealed
-`target-headers.json` store; header values, URLs and ports remain laptop-local. A registration with
-no approved manifest cannot be enabled. The settings screen's **Discover** action calls the
-laptop-local discovery RPC, then saves the returned manifest as the explicit approval pin. A later
-tools/list mismatch is `manifest-drift` and remains unavailable until the user approves again.
+The production population path is an owner-only local file named `targets.json` in the plugin host
+data directory. It must be a regular file owned by the running user with mode `0600`; invalid files
+are rejected. Each registration has a stable name, loopback HTTP URL, deadline and byte limits, an
+optional approved manifest pin, an `enabled` flag defaulting to `false`, and `headerRefs`. Header
+references name values in the sealed `target-headers.json` store; header values, URLs and ports stay
+in local host data and never travel in a relay payload. The plugin only reads this configuration;
+the companion local command-line workflow performs discovery, approval, enable/disable, and header
+secret changes without echoing secret values. A registration with no approved manifest cannot be
+enabled. A later tools/list mismatch is `manifest-drift` and remains unavailable until the user
+approves again.
+
+The platform pairing link grants its holder broad daemon control. This local configuration boundary
+is defense-in-depth against accidental RPC misuse and secret exfiltration; it is not a guarantee
+against a malicious paired peer.
 
 For documentation, a disabled local MCP example is:
 
