@@ -18,7 +18,7 @@ import { TARGET_CONFIG_FILE, TARGET_CONFIG_VERSION } from "./target-config-file.
 import { writePrivateJson } from "./private-json.server";
 import { createRemoteTargetClient, createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
-import { REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
+import { REMOTE_TARGET_DISCOVERY_BACKOFF_MS, REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 import { targetProxyFileName } from "./tool-proxy.server";
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
@@ -1068,6 +1068,100 @@ describe("registered target configuration through the production RPC entrypoint"
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("coalesces proactive and launch discovery for one peer-target pair", async () => {
+    vi.resetModules();
+    let calls = 0;
+    let resolveDiscovery!: (value: unknown) => void;
+    const discovery = new Promise((resolve) => { resolveDiscovery = resolve; });
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    const manifest = targetManifestVersion(tools);
+    const client: RemoteTargetClient = {
+      listTools: async () => {
+        calls += 1;
+        return discovery;
+      },
+      callTool: async () => ({ manifest, result: { content: [] } }),
+    };
+    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+    const first = plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    const second = plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    await plugin.settle();
+    expect(calls).toBe(1);
+    resolveDiscovery({ manifest, result: { tools } });
+    await Promise.all([first, second]);
+    expect(readRemoteTargetManifests(plugin.stateDir)).toHaveLength(1);
+  });
+
+  it("retries discovery at the bounded backoff caps", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+      const manifest = targetManifestVersion(tools);
+      const client: RemoteTargetClient = {
+        listTools: async () => {
+          calls += 1;
+          if (calls < 3) throw new RelayCarrierError("unavailable", "temporary");
+          return { manifest, result: { tools } };
+        },
+        callTool: async () => ({ manifest, result: { content: [] } }),
+      };
+      const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+      const creating = plugin.createAgent({ provider: "claude", cwd: "/repo" });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BACKOFF_MS[0]);
+      await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BACKOFF_MS[1]);
+      await creating;
+      expect(calls).toBe(3);
+      expect(readRemoteTargetManifests(plugin.stateDir)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels retries when the caller switch turns off", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const client: RemoteTargetClient = {
+        listTools: async () => {
+          calls += 1;
+          throw new RelayCarrierError("unavailable", "temporary");
+        },
+        callTool: async () => { throw new RelayCarrierError("unavailable", "temporary"); },
+      };
+      const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+      await vi.advanceTimersByTimeAsync(0);
+      await plugin.switchTo(off);
+      await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BACKOFF_MS[0] + REMOTE_TARGET_DISCOVERY_BACKOFF_MS[1] + 1_000);
+      expect(calls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not persist a late reply after a selection is removed", async () => {
+    vi.resetModules();
+    let resolveDiscovery!: (value: unknown) => void;
+    const discovery = new Promise((resolve) => { resolveDiscovery = resolve; });
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    const manifest = targetManifestVersion(tools);
+    const client: RemoteTargetClient = {
+      listTools: async () => discovery,
+      callTool: async () => ({ manifest, result: { content: [] } }),
+    };
+    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+    const creating = plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    await plugin.settle();
+    await plugin.switchTo(ready({ enabled: true, remoteTargets: [] }, "selection-removed"));
+    resolveDiscovery({ manifest, result: { tools } });
+    const created = await creating as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(readRemoteTargetManifests(plugin.stateDir)).toEqual([]);
   });
 
   it("shows a visible warning and injects no server when a remote target is never pinned", async () => {

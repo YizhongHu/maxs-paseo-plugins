@@ -366,11 +366,16 @@ devDependency used only by the isolated test server; the plugin runtime uses the
 
 On a caller daemon, the `remoteTargets` setting selects entries by peer name or server ID and
 registration name. It contains names only; links, URLs, headers and secrets remain in the daemon's
-local stores. At agent creation, each selected entry discovers its approved manifest through the
-production relay carrier in parallel with a 2.5-second total bound. A reachable peer refreshes the
-owner-only cached manifest; an unreachable peer can reuse its last approved tools and schemas, with
-calls returning a typed unavailable error until the peer returns. A first-time unreachable entry
-gets no server and a visible warning.
+local stores. The plugin proactively discovers each selected entry when it starts and whenever the
+setting changes, before an agent launch normally needs it. Discovery uses only the read-only
+`tools/list` operation and coalesces concurrent work per peer-target pair. It makes up to three
+attempts total (two retries), with 100 ms then 500 ms backoff; 500 ms is the backoff cap. Each
+launch also waits at most 10 seconds for discovery. If that launch bound expires, the discovery
+continues in the background and persists a valid provider-approved manifest when it completes, so a
+later launch can use the warm cache. A reachable peer refreshes the owner-only cached manifest; an
+unreachable peer can reuse its last approved tools and schemas, with calls returning a typed
+unavailable error until the peer returns. A first-time unreachable entry gets no server and a
+visible warning that discovery failed and no server was injected.
 
 Each injected server forwards `tools/list` and `tools/call` through the carrier with the manifest
 version it was built from. Re-pinning, disabling or removing the provider registration invalidates
