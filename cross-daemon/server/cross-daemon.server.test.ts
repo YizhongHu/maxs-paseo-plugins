@@ -10,13 +10,13 @@ import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../sha
 import { RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
 import { TARGET_REGISTRY_MAX_RESPONSE_BYTES, targetRegistrationConfigSchema, type TargetRegistrationConfig } from "../shared/target-registry.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
-import { createHostDaemonClient, createRelayCarrier, RelayCarrierError, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import { createHostDaemonClient, createRelayCarrier, handleRelayCarrierRequest, RelayCarrierError, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 import { createPasswordSealer } from "./password-sealer.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
 import { TARGET_CONFIG_FILE, TARGET_CONFIG_VERSION } from "./target-config-file.server";
 import { writePrivateJson } from "./private-json.server";
-import { createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
+import { createRemoteTargetClient, createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
 import { REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 import { targetProxyFileName } from "./tool-proxy.server";
@@ -970,20 +970,37 @@ describe("registered target configuration through the production RPC entrypoint"
     const callStarted = new Promise<void>((resolve) => { resolveCallStarted = resolve; });
     const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
     const manifest = targetManifestVersion(tools);
-    const client: RemoteTargetClient = {
-      listTools: async () => ({ manifest, result: { tools } }),
-      callTool: async (_peer, _target, _name, _args, _expectedManifest, signal) => {
-        resolveCallStarted();
-        await new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new RelayCarrierError("outcome-unknown", "outcome-unknown", undefined, "unavailable", true)), { once: true }));
-        throw new Error("unreachable");
-      },
-    };
-    const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+    const carrierPeer: Peer = { serverId: "peer-1", name: "peer", link: "https://app.paseo.sh/#offer=eyJ2IjoyLCJzZXJ2ZXJJZCI6InBlZXItMSIsImRhZW1vblB1YmxpY0tleUI2NCI6ImtleSIsInJlbGF5Ijp7ImVuZHBvaW50IjoicmVsYXkudGVzdDo0NDMiLCJ1c2VUbHMiOmZhbHNlfX0" };
+    let dispatched = 0;
+    let releaseReceiver!: () => void;
+    const receiverRelease = new Promise<void>((resolve) => { releaseReceiver = resolve; });
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientFactory: { create: () => ({
+        connect: async () => {},
+        close: async () => {},
+        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        invokePluginRpc: async (_plugin, _method, input) => {
+          dispatched += 1;
+          const response = await handleRelayCarrierRequest(input, async (request) => {
+            if (request.operation === "mcp.tools/list") return { manifest, result: { tools } };
+            resolveCallStarted();
+            await receiverRelease;
+            return { manifest, result: { content: [] } };
+          });
+          return response;
+        },
+      }) },
+    });
+    const client = createRemoteTargetClient(carrier);
+    const { plugin } = remotePlugin([{ peer: carrierPeer.serverId, target: "example-target" }], client, undefined, [carrierPeer]);
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
-    const pending = plugin.callTarget(remoteTargetKey("tower", "example-target"), "lookup", {}, manifest);
+    const pending = plugin.callTarget(remoteTargetKey(carrierPeer.serverId, "example-target"), "lookup", {}, manifest);
     await callStarted;
     await plugin.switchTo(off);
-    await expect(pending).resolves.toMatchObject({ error: "outcome-unknown" });
+    await expect(pending).resolves.toMatchObject({ error: "mutation outcome is unknown; reconcile before retrying" });
+    expect(dispatched).toBe(2);
+    releaseReceiver();
   });
 
   it("uses a persisted manifest when discovery is temporarily unavailable", async () => {

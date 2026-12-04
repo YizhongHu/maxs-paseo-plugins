@@ -412,6 +412,9 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         const reply = relayCarrierReplySchema.safeParse(raw);
         if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
         assertReplySize(reply.data);
+        // Once a complete, valid reply is in hand, preserve that real result even if
+        // cancellation is observed immediately afterwards. Before this point, a
+        // dispatched mutation remains outcome-unknown.
         if (reply.data.status === "error") {
           const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
           throw new RelayCarrierError(

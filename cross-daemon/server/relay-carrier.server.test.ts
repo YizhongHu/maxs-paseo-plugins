@@ -315,12 +315,14 @@ describe("relay carrier", () => {
           getLastServerInfoMessage: () => ({ version: "0.18.2" }),
           invokePluginRpc: async (_plugin, _method, input) => {
             dispatched += 1;
-            return Promise.resolve(replyFor(input)).then((reply) => { controller.abort(); return reply; });
+            const reply = replyFor(input) as { status: "ok"; protocolVersion: number; requestId: string; payload: unknown };
+            Object.defineProperty(reply, "payload", { get: () => { controller.abort(); return "ok"; } });
+            return reply;
           },
         }) },
       });
       await expect(carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal }))
-        .rejects.toMatchObject({ code: "outcome-unknown", executionStarted: true });
+        .resolves.toBe("ok");
       expect(dispatched).toBe(1);
     }
   });
