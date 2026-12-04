@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { PluginBeforeRequests, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginBeforeRequests, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import {
   crossDaemonSettings,
@@ -13,7 +13,7 @@ import {
   setPeerPassword,
   setPeers,
 } from "../shared/cross-daemon.shared";
-import { withCrossDaemonTools } from "./agent-injection.server";
+import { withCrossDaemonTools, type ProviderMetadata } from "./agent-injection.server";
 import { createAgentLifecycle } from "./agent-lifecycle.server";
 import type { PaseoCli } from "./paseo-cli.server";
 import { createMessenger, startDeliveryWorker } from "./messenger.server";
@@ -320,7 +320,15 @@ export function registerCrossDaemon(
     });
   }
 
-  const prepareAgentRequest = async (request: PluginBeforeRequests["agent.create"]): Promise<PluginBeforeRequests["agent.create"]> => {
+  const readProviderMetadata = async (paseo: PluginHandlerContext["paseo"]): Promise<ProviderMetadata> => {
+    try {
+      const { config } = await paseo.config.get();
+      return (config.providers ?? {}) as ProviderMetadata;
+    } catch {
+      return {};
+    }
+  };
+  const prepareAgentRequest = async (request: PluginBeforeRequests["agent.create"], providerMetadata: ProviderMetadata = {}): Promise<PluginBeforeRequests["agent.create"]> => {
     try {
       const { launch, toolNames, targetProxy } = await toolServer;
       const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
@@ -333,14 +341,14 @@ export function registerCrossDaemon(
           tools: entry.manifest.tools,
         });
       }
-      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers) };
+      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers, providerMetadata) };
     } catch {
       return request;
     }
   };
 
   // A plugin fault must not stop agents being created: they start without the cross-daemon tools.
-  server.before("agent.create", async ({ request }) => prepareAgentRequest(request));
+  server.before("agent.create", async ({ request }, { paseo }) => prepareAgentRequest(request, await readProviderMetadata(paseo)));
 
   server.handle(describeDaemon, async (_input, { paseo }) => {
     const { config } = await paseo.config.get();

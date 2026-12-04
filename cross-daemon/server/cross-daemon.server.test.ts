@@ -54,8 +54,15 @@ function startPlugin(
   let state = initial;
   const listeners = new Set<(next: State) => void>();
   const handlers = new Map<string, (input: unknown) => unknown>();
-  const hooks = new Map<string, (input: { request: unknown }) => unknown>();
-  const context = { paseo: { config: { get: async () => ({ config: { relay: { enabled: relayEnabled } } }) } } as unknown as PaseoApi };
+  const hooks = new Map<string, (input: { request: unknown }, context?: unknown) => unknown>();
+  const context = { paseo: { config: { get: async () => ({ config: {
+    relay: { enabled: relayEnabled },
+    providers: {
+      "claude-c3e7b5a52dde": { extends: "claude" },
+      "codex-fcf50c3caa72": { extends: "codex" },
+      antigravity: { extends: "acp" },
+    },
+  } }) } } as unknown as PaseoApi };
   const server = {
     registerSettings: () => {
       const contracts = settingsRpc(crossDaemonSettings.id);
@@ -122,7 +129,7 @@ function startPlugin(
       await Promise.all([...listeners].map((listener) => listener(next)));
     },
     settle: () => new Promise((resolve) => setTimeout(resolve, 10)),
-    createAgent: async (config: object) => hooks.get("agent.create")!({ request: { config } }),
+    createAgent: async (config: object) => hooks.get("agent.create")!({ request: { config } }, context),
     callTool: async (name: string, args: object) => callTool(join(await (stateDirOverride ?? Promise.resolve(stateDir)), "tools.sock"), name, args),
     callTarget: async (target: string, name: string, args: object, expectedManifest?: string) => callSocket(join(await (stateDirOverride ?? Promise.resolve(stateDir)), "tools.sock"), {
       type: "target-call", target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}), callerAgentId: null,
@@ -869,6 +876,8 @@ describe("registered target configuration through the production RPC entrypoint"
     }
     const unsupported = await plugin.createAgent({ provider: "unsupported-provider", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     expect(unsupported.config.mcpServers?.["relay-remote-tower-example-target"]).toBeUndefined();
+    const lookalike = await plugin.createAgent({ provider: "codex-imaginary", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(lookalike.config.mcpServers?.["relay-remote-tower-example-target"]).toBeUndefined();
     const proxySource = readFileSync(join(plugin.stateDir, "target-proxy-remote-tower-example-target.cjs"), "utf8");
     expect(proxySource).toContain('"name":"lookup"');
     expect(proxySource).toContain('"inputSchema"');

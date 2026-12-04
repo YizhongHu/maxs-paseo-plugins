@@ -111,4 +111,21 @@ describe("tool proxy started by an agent", () => {
     const ping = await proxy.request("ping");
     expect(ping.result).toEqual({});
   });
+
+  it("rejects an oversized stdio line and remains usable", async () => {
+    const dir = makeTempDir("cd-");
+    const proxy = startProxy(installToolProxy(dir, { socketPath: join(dir, "missing.sock"), tools: [] }), "agent-7");
+    stops.push(() => proxy.child.kill());
+    const oversized = await proxy.sendRaw(JSON.stringify({ id: 99, method: "ping", params: { value: "x".repeat(256 * 1024) } }));
+    expect(oversized).toMatchObject({ id: null, error: { code: -32600, message: "Request line exceeds size limit" } });
+    await expect(proxy.request("ping")).resolves.toMatchObject({ result: {} });
+  });
+
+  it("caps oversized stdio replies before writing them", async () => {
+    const dir = makeTempDir("cd-");
+    const tools = [{ name: "large", description: "x".repeat(4 * 1024 * 1024 + 100_000), inputSchema: {} }];
+    const proxy = startProxy(installToolProxy(dir, { socketPath: join(dir, "missing.sock"), tools }), "agent-7");
+    stops.push(() => proxy.child.kill());
+    await expect(proxy.request("tools/list")).resolves.toMatchObject({ error: { code: -32000, message: "Reply exceeds size limit" } });
+  });
 });

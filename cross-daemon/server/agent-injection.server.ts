@@ -12,25 +12,27 @@ export interface InjectedTargetServer {
 }
 
 type ProviderCapabilities = { mcp: boolean; preapprove: boolean };
+export type ProviderMetadata = Readonly<Record<string, { extends?: string }>>;
 
-// These are full provider IDs, not substring matches. Paseo Accounts uses the same
-// provider ID followed by its opaque account key; the anchored forms are kept here
-// because the daemon passes those IDs to the create hook unchanged on some versions.
-const ACCOUNT_PROVIDER_IDS: readonly { pattern: RegExp; capabilities: ProviderCapabilities }[] = [
-  { pattern: /^claude-[A-Za-z0-9]+$/, capabilities: { mcp: true, preapprove: true } },
-  { pattern: /^codex-[A-Za-z0-9]+$/, capabilities: { mcp: true, preapprove: true } },
-];
 const PROVIDER_CAPABILITIES = new Map<string, ProviderCapabilities>([
   ["claude", { mcp: true, preapprove: true }],
   ["codex", { mcp: true, preapprove: true }],
   ["opencode", { mcp: true, preapprove: false }],
-  ["antigravity", { mcp: true, preapprove: false }],
+  ["acp", { mcp: true, preapprove: false }],
 ]);
 
-export function providerCapabilities(provider: string): ProviderCapabilities | undefined {
-  const exact = PROVIDER_CAPABILITIES.get(provider);
-  if (exact) return exact;
-  return ACCOUNT_PROVIDER_IDS.find(({ pattern }) => pattern.test(provider))?.capabilities;
+function resolveProviderBase(provider: string, metadata: ProviderMetadata, seen = new Set<string>()): string | undefined {
+  if (PROVIDER_CAPABILITIES.has(provider)) return provider;
+  if (seen.has(provider)) return undefined;
+  const parent = metadata[provider]?.extends;
+  if (!parent) return undefined;
+  seen.add(provider);
+  return resolveProviderBase(parent, metadata, seen);
+}
+
+export function providerCapabilities(provider: string, metadata: ProviderMetadata = {}): ProviderCapabilities | undefined {
+  const base = resolveProviderBase(provider, metadata);
+  return base ? PROVIDER_CAPABILITIES.get(base) : undefined;
 }
 
 function isToolDefinition(value: unknown): value is { name: string; inputSchema: Record<string, unknown> } {
@@ -45,8 +47,9 @@ export function withCrossDaemonTools(
   launch: { command: string; proxyPath: string },
   toolNames: readonly string[],
   targetServers: readonly InjectedTargetServer[] = [],
+  providerMetadata: ProviderMetadata = {},
 ): AgentSessionConfig {
-  const capabilities = providerCapabilities(config.provider);
+  const capabilities = providerCapabilities(config.provider, providerMetadata);
   if (!capabilities?.mcp) return config;
   const mcpServers = { ...config.mcpServers };
   const withServer: AgentSessionConfig = {
