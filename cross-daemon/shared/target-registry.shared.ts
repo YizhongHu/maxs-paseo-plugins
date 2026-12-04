@@ -3,6 +3,9 @@ import contract from "./target-registry-contract.json";
 
 export const TARGET_REGISTRY_PROTOCOL_VERSION = contract.protocolVersion as 1;
 export const TARGET_REGISTRY_MAX_NAME_LENGTH = contract.maxNameLength;
+export const TARGET_REGISTRY_NAME_PATTERN = contract.namePattern;
+export const TARGET_REGISTRY_MAX_REFERENCE_LENGTH = contract.maxReferenceLength;
+export const TARGET_REGISTRY_REFERENCE_PATTERN = contract.referencePattern;
 export const TARGET_REGISTRY_MAX_DEADLINE_MS = contract.maxDeadlineMs;
 export const TARGET_REGISTRY_MAX_REQUEST_BYTES = contract.maxRequestBytes;
 export const TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES = contract.defaultResponseBytes;
@@ -13,8 +16,8 @@ export const TARGET_REGISTRY_OVERSIZE_HINT = contract.oversizeHint;
 export const TARGET_REGISTRY_SEAL_PURPOSE = contract.sealPurpose;
 export const TARGET_REGISTRY_MCP_PROTOCOL_VERSION = contract.mcpProtocolVersion;
 
-export const targetNameSchema = z.string().min(1).max(TARGET_REGISTRY_MAX_NAME_LENGTH).regex(/^[A-Za-z0-9._-]+$/);
-export const targetHeaderReferenceSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/);
+export const targetNameSchema = z.string().min(1).max(TARGET_REGISTRY_MAX_NAME_LENGTH).regex(new RegExp(TARGET_REGISTRY_NAME_PATTERN));
+export const targetHeaderReferenceSchema = z.string().min(1).max(TARGET_REGISTRY_MAX_REFERENCE_LENGTH).regex(new RegExp(TARGET_REGISTRY_REFERENCE_PATTERN));
 export const targetManifestSchema = z.object({
   version: z.string().regex(/^[0-9a-f]{64}$/),
   tools: z.array(z.json()),

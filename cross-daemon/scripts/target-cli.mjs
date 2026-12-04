@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createCipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -8,6 +8,7 @@ import {
   fchmodSync,
   fsyncSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { readMcpReply } from "../shared/target-protocol.shared.mjs";
 
 const contract = JSON.parse(readFileSync(new URL("../shared/target-registry-contract.json", import.meta.url), "utf8"));
 const VERSION = contract.protocolVersion;
@@ -111,7 +113,6 @@ function writeOwnerJson(file, value) {
     // symlink an explicit error while the lock prevents cooperating writers from racing.
     assertWritableTarget(file);
     renameSync(temp, file);
-    chmodSync(file, OWNER_FILE);
     const dirFd = openSync(dirname(file), constants.O_RDONLY);
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
   } catch (error) {
@@ -141,11 +142,7 @@ async function withLock(stateDir, action) {
     } catch (error) {
       if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
       if (error?.code !== "EEXIST") fail("state lock is unavailable");
-      try {
-        const lockStat = lstatSync(lock);
-        if (lockStat.isSymbolicLink()) fail("state lock is unsafe");
-        checkOwnerStat(lockStat, "state lock");
-      } catch {}
+      recoverDeadLock(lock);
       if (Date.now() - started > 15_000) fail("state is busy");
       await sleep(10);
     }
@@ -154,6 +151,32 @@ async function withLock(stateDir, action) {
     return await action();
   } finally {
     try { unlinkSync(lock); } catch {}
+  }
+}
+
+function recoverDeadLock(lock) {
+  let fd;
+  try {
+    fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    checkOwnerStat(stat, "state lock");
+    const pid = Number(readFileSync(fd, "utf8").trim());
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    try { process.kill(pid, 0); return; } catch (error) { if (error?.code !== "ESRCH") return; }
+    const stale = `${lock}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
+    try {
+      linkSync(lock, stale);
+      const linked = lstatSync(stale);
+      const current = lstatSync(lock);
+      if (linked.dev !== stat.dev || linked.ino !== stat.ino || current.dev !== stat.dev || current.ino !== stat.ino) return;
+      unlinkSync(lock);
+    } finally {
+      try { unlinkSync(stale); } catch {}
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "EEXIST") fail("state lock is unsafe");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -166,12 +189,12 @@ function onlyKeys(value, keys) {
 }
 
 function validName(value) {
-  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(value)) fail("target name is invalid");
+  if (typeof value !== "string" || value.length < 1 || value.length > contract.maxNameLength || !new RegExp(contract.namePattern).test(value)) fail("target name is invalid");
   return value;
 }
 
 function validReference(value) {
-  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(value)) fail("header reference is invalid");
+  if (typeof value !== "string" || value.length < 1 || value.length > contract.maxReferenceLength || !new RegExp(contract.referencePattern).test(value)) fail("header reference is invalid");
   return value;
 }
 
@@ -185,7 +208,7 @@ function validUrl(value) {
   let url;
   try { url = new URL(value); } catch { fail("target URL must be loopback HTTP"); }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!(["http:", "https:"].includes(url.protocol) && !url.username && !url.password && ["localhost", "127.0.0.1", "::1"].includes(host))) {
+  if (!(["http:", "https:"].includes(url.protocol) && !url.username && !url.password && contract.loopbackHosts.map((item) => item.replace(/^\[|\]$/g, "")).includes(host))) {
     fail("target URL must be loopback HTTP");
   }
   return value;
@@ -238,13 +261,16 @@ function readConfig(stateDir) {
 
 function parseHeaders(value) {
   if (!isObject(value)) fail("header store is invalid");
-  for (const target of Object.values(value)) {
+  const result = Object.create(null);
+  for (const [name, target] of Object.entries(value)) {
     if (!isObject(target)) fail("header store is invalid");
+    result[name] = Object.create(null);
     for (const sealed of Object.values(target)) {
       if (!onlyKeys(sealed, ["iv", "tag", "data"]) || Object.values(sealed).some((item) => typeof item !== "string" || item.length === 0)) fail("header store is invalid");
     }
+    for (const [reference, sealed] of Object.entries(target)) result[name][reference] = sealed;
   }
-  return value;
+  return result;
 }
 
 function readHeaders(stateDir) {
@@ -261,6 +287,16 @@ function readKey(file) {
     if (raw.length === 0) fail("daemon key is invalid");
     return Buffer.from(hkdfSync("sha256", raw, Buffer.alloc(0), SEAL_PURPOSE, 32));
   } catch { fail("daemon key is invalid"); }
+}
+
+function openSealed(key, sealed) {
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(sealed.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(sealed.tag, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(sealed.data, "base64")), decipher.final()]).toString("utf8");
+  } catch {
+    fail("required header secret is unavailable");
+  }
 }
 
 function seal(key, value) {
@@ -281,25 +317,16 @@ function manifestFor(tools) {
   return { version, tools };
 }
 
-async function responseJson(response, allowEmpty = false, expectedId) {
-  let bytes;
-  try { bytes = new Uint8Array(await response.arrayBuffer()); } catch { fail("target discovery failed"); }
-  if (bytes.byteLength > MAX_RESPONSE) fail("target discovery response is too large");
-  if (bytes.byteLength === 0 && allowEmpty) return undefined;
-  let value;
-  try { value = JSON.parse(new TextDecoder().decode(bytes)); } catch { fail("target discovery returned invalid MCP data"); }
-  if (!isObject(value) || value.jsonrpc !== "2.0" || (expectedId !== undefined && value.id !== expectedId) || (Object.prototype.hasOwnProperty.call(value, "result") === Object.prototype.hasOwnProperty.call(value, "error"))) fail("target discovery returned invalid MCP data");
-  if (Object.prototype.hasOwnProperty.call(value, "error")) fail("target discovery returned an MCP error");
-  return value.result;
-}
-
-async function discoverTarget(registration, headers) {
+async function discoverTarget(registration, headers, key) {
   const resolved = Object.fromEntries(Object.entries(registration.headerRefs).map(([header, reference]) => {
-    const value = headers[registration.name]?.[reference];
-    if (value === undefined) fail("required header secret is missing");
-    return [header, value];
+    const sealed = Object.prototype.hasOwnProperty.call(headers, registration.name) ? headers[registration.name]?.[reference] : undefined;
+    if (sealed === undefined) fail("required header secret is unavailable");
+    return [header, openSealed(key, sealed)];
   }));
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), registration.deadlineMs);
   let session;
+  let negotiatedVersion;
   let id = 0;
   const request = async (method, params, allowEmpty = false) => {
     const requestId = method.startsWith("notifications/") ? undefined : `cli-${++id}`;
@@ -309,33 +336,47 @@ async function discoverTarget(registration, headers) {
     try {
       response = await fetch(registration.url, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...resolved, ...(session ? { "mcp-session-id": session } : {}) },
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...resolved, ...(session ? { "mcp-session-id": session } : {}), ...(negotiatedVersion ? { "MCP-Protocol-Version": negotiatedVersion } : {}) },
         body,
         redirect: "error",
+        signal: controller.signal,
       });
     } catch { fail("target discovery failed"); }
     if (!response.ok && response.status !== 202) fail("target discovery failed");
     const responseSession = response.headers.get("mcp-session-id");
     if (responseSession) session = responseSession;
-    return responseJson(response, allowEmpty, requestId);
+    let parsed;
+    try {
+      parsed = await readMcpReply(response, { contentType: response.headers.get("content-type") ?? undefined, expectedId: requestId, method, maxBytes: Math.min(registration.maxResponseBytes, MAX_RESPONSE), signal: controller.signal, deadlineAt: Date.now() + registration.deadlineMs, invalid: () => new CliError("target discovery returned invalid MCP data"), oversize: () => new CliError("target discovery response is too large") });
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      fail("target discovery failed");
+    }
+    if (parsed.definiteError) fail("target discovery returned an MCP error");
+    return parsed.kind === "empty" ? undefined : parsed.result;
   };
-  const initialized = await request("initialize", { protocolVersion: MCP_VERSION, capabilities: {}, clientInfo: { name: "paseo-cross-daemon", version: "0.11.0" } });
-  if (!isObject(initialized) || initialized.protocolVersion !== MCP_VERSION) fail("target discovery returned an unsupported MCP version");
-  await request("notifications/initialized", {}, true);
-  const tools = [];
-  const cursors = new Set();
-  let cursor;
-  for (let page = 0; page < 32; page += 1) {
-    const result = await request("tools/list", cursor ? { cursor } : {});
-    if (!isObject(result) || !Array.isArray(result.tools)) fail("target discovery returned invalid tools");
-    tools.push(...result.tools);
-    if (!result.nextCursor) break;
-    if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) fail("target discovery pagination is invalid");
-    cursors.add(result.nextCursor);
-    cursor = result.nextCursor;
-    if (page === 31) fail("target discovery pagination is too long");
+  try {
+    const initialized = await request("initialize", { protocolVersion: MCP_VERSION, capabilities: {}, clientInfo: { name: "paseo-cross-daemon", version: "0.11.0" } });
+    if (!isObject(initialized) || initialized.protocolVersion !== MCP_VERSION) fail("target discovery returned an unsupported MCP version");
+    negotiatedVersion = initialized.protocolVersion;
+    await request("notifications/initialized", {}, true);
+    const tools = [];
+    const cursors = new Set();
+    let cursor;
+    for (let page = 0; page < 32; page += 1) {
+      const result = await request("tools/list", cursor ? { cursor } : {});
+      if (!isObject(result) || !Array.isArray(result.tools)) fail("target discovery returned invalid tools");
+      tools.push(...result.tools);
+      if (!result.nextCursor) break;
+      if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) fail("target discovery pagination is invalid");
+      cursors.add(result.nextCursor);
+      cursor = result.nextCursor;
+      if (page === 31) fail("target discovery pagination is too long");
+    }
+    return manifestFor(tools);
+  } finally {
+    clearTimeout(timeout);
   }
-  return manifestFor(tools);
 }
 
 function option(args, name, required = false) {
@@ -428,7 +469,9 @@ async function main(argv) {
     const name = validName(option(args, "--name", true));
     const result = await withLock(common.stateDir, async () => {
       const config = readConfig(common.stateDir);
-      return discoverTarget(findTarget(config, name), readHeaders(common.stateDir));
+      const target = findTarget(config, name);
+      const key = Object.keys(target.headerRefs).length > 0 ? readKey(common.keyFile) : undefined;
+      return discoverTarget(target, readHeaders(common.stateDir), key);
     });
     console.log(JSON.stringify(result));
     return;
@@ -439,7 +482,8 @@ async function main(argv) {
     const result = await withLock(common.stateDir, async () => {
       const config = readConfig(common.stateDir);
       const target = findTarget(config, name);
-      const current = await discoverTarget(target, readHeaders(common.stateDir));
+      const key = Object.keys(target.headerRefs).length > 0 ? readKey(common.keyFile) : undefined;
+      const current = await discoverTarget(target, readHeaders(common.stateDir), key);
       if (JSON.stringify(canonical(shown)) !== JSON.stringify(canonical(current))) fail("manifest changed; approval was not applied");
       const next = config.targets.map((candidate) => candidate.name === name ? { ...candidate, manifest: current, enabled: false } : candidate);
       writeOwnerJson(file, { version: VERSION, targets: next });
@@ -483,7 +527,7 @@ async function main(argv) {
         const config = readConfig(common.stateDir);
         const target = findTarget(config, name);
         const headers = readHeaders(common.stateDir);
-        headers[name] = { ...(headers[name] ?? {}), [reference]: seal(key, secret) };
+        headers[name] = { ...(headers[name] ?? Object.create(null)), [reference]: seal(key, secret) };
         const targets = config.targets.map((candidate) => candidate.name === name ? { ...candidate, headerRefs: { ...candidate.headerRefs, [header]: reference } } : candidate);
         writeOwnerJson(headerPath(common.stateDir), headers);
         writeOwnerJson(file, { version: VERSION, targets });

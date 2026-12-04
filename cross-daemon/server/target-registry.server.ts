@@ -14,10 +14,10 @@ import {
   type TargetErrorCode,
 } from "../shared/target-registry.shared";
 import type { Peer } from "../shared/cross-daemon.shared";
+import { readMcpReply } from "../shared/target-protocol.shared.mjs";
 import { RelayCarrierError, type RelayCarrierHandler, type RelayCarrierHandlerContext } from "./relay-carrier.server";
 
 export const MCP_PROTOCOL_VERSION = TARGET_REGISTRY_MCP_PROTOCOL_VERSION;
-const MAX_SSE_EVENTS = 1024;
 const MAX_PAGINATED_TOOL_PAGES = 32;
 
 export class TargetRegistryError extends Error {
@@ -165,127 +165,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface ParsedReply {
-  kind: "empty" | "reply";
-  result?: unknown;
-  definiteError?: boolean;
-}
-
-function parseRpcEnvelope(value: unknown, expectedId: string | undefined): ParsedReply | undefined {
-  if (!isRecord(value) || value.jsonrpc !== "2.0") return undefined;
-  if (expectedId !== undefined && value.id !== expectedId) return undefined;
-  if (expectedId === undefined && value.id !== undefined) return undefined;
-  const hasResult = Object.prototype.hasOwnProperty.call(value, "result");
-  const hasError = Object.prototype.hasOwnProperty.call(value, "error");
-  if (hasResult === hasError) return undefined;
-  if (hasError) {
-    if (!isRecord(value.error) || typeof value.error.code !== "number" || typeof value.error.message !== "string") return undefined;
-    return { kind: "reply", result: definiteTargetError(), definiteError: true };
-  }
-  return { kind: "reply", result: value.result };
-}
-
-function parseSseEvent(frame: string): unknown | undefined {
-  const data = frame.split(/\r?\n/)
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).replace(/^ /, ""))
-    .join("\n");
-  if (!data || data === "[DONE]") return undefined;
-  try {
-    return JSON.parse(data);
-  } catch {
-    return undefined;
-  }
-}
-
-async function readTargetReply(
-  response: TargetFetchResponse,
-  contentType: string | undefined,
-  expectedId: string | undefined,
-  method: string,
-  maxBytes: number,
-  context: TargetExecutionContext,
-): Promise<ParsedReply> {
-  if (response.status === 202 && method === "notifications/initialized") {
-    if (!response.body) {
-      const raw = await response.arrayBuffer();
-      if (raw.byteLength > maxBytes || raw.byteLength !== 0) throw safeTargetError("unavailable");
-    } else {
-      const reader = response.body.getReader();
-      let totalBytes = 0;
-      let done = false;
-      try {
-        while (true) {
-          const next = await readChunk(reader, context);
-          if (next.done) { done = true; break; }
-          totalBytes += next.value.byteLength;
-          if (totalBytes > maxBytes || totalBytes !== 0) throw safeTargetError("unavailable");
-        }
-      } finally {
-        if (!done) await reader.cancel().catch(() => {});
-      }
-    }
-    return { kind: "empty" };
-  }
-  const isSse = contentType?.toLowerCase().includes("text/event-stream") === true;
-  if (!response.body) {
-    const raw = await response.arrayBuffer();
-    if (raw.byteLength > maxBytes) throw safeTargetError("oversize");
-    const text = new TextDecoder().decode(raw);
-    if (!text.trim()) throw safeTargetError("unavailable");
-    let value: unknown;
-    try { value = JSON.parse(text); } catch { throw safeTargetError("unavailable"); }
-    const parsed = parseRpcEnvelope(value, expectedId);
-    if (!parsed) throw safeTargetError("unavailable");
-    return parsed;
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let totalBytes = 0;
-  let text = "";
-  let eventCount = 0;
-  let done = false;
-  try {
-    while (true) {
-      const next = await readChunk(reader, context);
-      if (next.done) { done = true; break; }
-      totalBytes += next.value.byteLength;
-      if (totalBytes > maxBytes) throw safeTargetError("oversize");
-      text += decoder.decode(next.value, { stream: true });
-      if (!isSse) continue;
-      while (true) {
-        const separator = text.match(/\r?\n\r?\n/);
-        if (!separator || separator.index === undefined) break;
-        const frame = text.slice(0, separator.index);
-        text = text.slice(separator.index + separator[0].length);
-        eventCount += 1;
-        if (eventCount > MAX_SSE_EVENTS) throw safeTargetError("oversize");
-        const value = parseSseEvent(frame);
-        if (value === undefined) continue;
-        const parsed = parseRpcEnvelope(value, expectedId);
-        if (parsed) return parsed;
-      }
-    }
-    if (isSse) {
-      if (text.trim()) {
-        eventCount += 1;
-        if (eventCount > MAX_SSE_EVENTS) throw safeTargetError("oversize");
-        const value = parseSseEvent(text);
-        const parsed = value === undefined ? undefined : parseRpcEnvelope(value, expectedId);
-        if (parsed) return parsed;
-      }
-      throw safeTargetError("unavailable");
-    }
-    const parsed = parseRpcEnvelope(JSON.parse(text), expectedId);
-    if (!parsed) throw safeTargetError("unavailable");
-    return parsed;
-  } catch (error) {
-    if (error instanceof SyntaxError) throw safeTargetError("unavailable");
-    throw error;
-  } finally {
-    if (!done) await reader.cancel().catch(() => {});
-  }
+async function readTargetReply(response: TargetFetchResponse, contentType: string | undefined, expectedId: string | undefined, method: string, maxBytes: number, context: TargetExecutionContext) {
+  const parsed = await readMcpReply(response, {
+    contentType,
+    expectedId,
+    method,
+    maxBytes,
+    signal: context.signal,
+    deadlineAt: context.deadlineAt,
+    readChunk: (reader) => readChunk(reader, context),
+    invalid: () => safeTargetError("unavailable"),
+    oversize: () => safeTargetError("oversize"),
+  });
+  return parsed.definiteError ? { ...parsed, result: definiteTargetError() } : parsed;
 }
 
 async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, context: TargetExecutionContext): Promise<ReadableStreamReadResult<Uint8Array>> {

@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { readLocalTargetConfig } from "./target-config-file.server";
@@ -22,6 +22,8 @@ import {
   targetRegistrationConfigSchema,
 } from "../shared/target-registry.shared";
 import contract from "../shared/target-registry-contract.json";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 
 const cli = join(import.meta.dirname, "..", "scripts", "target-cli.mjs");
 
@@ -35,9 +37,9 @@ function state() {
   return { root, stateDir, keyFile, key };
 }
 
-function run(args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+function run(args: string[], input?: string, env: NodeJS.ProcessEnv = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     child.stdout.on("data", (chunk) => stdout.push(Buffer.from(chunk)));
@@ -48,14 +50,31 @@ function run(args: string[], input?: string): Promise<{ code: number; stdout: st
   });
 }
 
-async function fakeTarget() {
+function start(args: string[]) {
+  const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout.on("data", (chunk) => stdout.push(Buffer.from(chunk)));
+  child.stderr.on("data", (chunk) => stderr.push(Buffer.from(chunk)));
+  const done = new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => child.on("close", (code) => resolve({ code: code ?? 1, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() })));
+  child.stdin.end();
+  return { child, done };
+}
+
+async function fakeTarget(options: { authorization?: string } = {}) {
   let tools: unknown[] = [{ name: "alpha", description: "synthetic", inputSchema: { type: "object" } }];
+  let requestCount = 0;
   const server: Server = createServer(async (request, response) => {
     if (request.url?.includes("redirect")) {
       response.writeHead(302, { location: "http://127.0.0.1:1/mcp" }).end();
       return;
     }
     const chunks: Buffer[] = [];
+    requestCount += 1;
+    if (options.authorization !== undefined && request.headers.authorization !== options.authorization) {
+      response.writeHead(401).end();
+      return;
+    }
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     let body: { id?: string; method?: string };
     try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: string; method?: string }; } catch { response.writeHead(400).end(); return; }
@@ -74,11 +93,54 @@ async function fakeTarget() {
   return {
     url: `http://127.0.0.1:${address.port}/mcp`,
     setTools(next: unknown[]) { tools = next; },
+    requestCount: () => requestCount,
     close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };
 }
 
 function common(s: ReturnType<typeof state>) { return ["--state-dir", s.stateDir]; }
+
+async function sdkTarget(enableJsonResponse: boolean) {
+  const mcp = new McpServer({ name: "synthetic-target", version: "1" });
+  mcp.registerTool("alpha", { description: "synthetic", inputSchema: {} }, async () => ({ content: [] }));
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), enableJsonResponse });
+  await mcp.connect(transport);
+  const protocolVersions: string[] = [];
+  const server = createServer(async (request, response) => {
+    protocolVersions.push(String(request.headers["mcp-protocol-version"] ?? ""));
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks);
+    const webRequest = new Request(`http://${request.headers.host}${request.url}`, {
+      method: request.method,
+      headers: request.headers as Record<string, string>,
+      body: body.length === 0 ? undefined : body,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    const webResponse = await transport.handleRequest(webRequest);
+    response.writeHead(webResponse.status, Object.fromEntries(webResponse.headers));
+    if (!webResponse.body) { response.end(); return; }
+    const reader = webResponse.body.getReader();
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        response.write(Buffer.from(next.value));
+      }
+    } finally {
+      reader.releaseLock();
+      response.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("SDK target did not bind");
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    protocolVersions,
+    close: async () => { await mcp.close(); await new Promise<void>((resolve) => server.close(() => resolve())); },
+  };
+}
 
 describe("shipped target registration command", { timeout: 30_000 }, () => {
   it("registers, discovers, pins exact approval, enables, and round-trips through the loader", async () => {
@@ -113,6 +175,9 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
       protocolVersion: 1,
       mcpProtocolVersion: TARGET_REGISTRY_MCP_PROTOCOL_VERSION,
       maxNameLength: TARGET_REGISTRY_MAX_NAME_LENGTH,
+      namePattern: contract.namePattern,
+      maxReferenceLength: contract.maxReferenceLength,
+      referencePattern: contract.referencePattern,
       maxDeadlineMs: TARGET_REGISTRY_MAX_DEADLINE_MS,
       maxRequestBytes: TARGET_REGISTRY_MAX_REQUEST_BYTES,
       defaultResponseBytes: TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES,
@@ -247,5 +312,95 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     expect(results.every((result) => result.code === 0)).toBe(true);
     expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(Array.from({ length: 12 }, (_, index) => `target-${index}`).sort());
     expect((await import("node:fs")).readdirSync(s.stateDir).filter((name) => name.endsWith(".tmp") || name === ".target-config.lock")).toEqual([]);
+  });
+
+  it("authenticates discovery and approval before contacting the target", async () => {
+    const s = state();
+    const target = await fakeTarget({ authorization: "Bearer synthetic" });
+    onTestFinished(() => target.close());
+    expect((await run(["register", ...common(s), "--name", "alpha", "--url", target.url])).code).toBe(0);
+    expect((await run(["header", "set", ...common(s), "--key-file", s.keyFile, "--name", "alpha", "--ref", "token", "--header", "authorization", "--value-stdin"], "Bearer synthetic\n")).code).toBe(0);
+    const headerFile = join(s.stateDir, "target-headers.json");
+    const originalHeaders = JSON.parse(readFileSync(headerFile, "utf8"));
+    const missing = await run(["discover", ...common(s), "--name", "alpha"]);
+    expect(missing.code).not.toBe(0);
+    expect(target.requestCount()).toBe(0);
+    const wrongKey = join(s.root, "wrong-key.json");
+    writeFileSync(wrongKey, JSON.stringify({ v: 2, secretKeyB64: randomBytes(32).toString("base64") }), { mode: 0o600 });
+    const wrong = await run(["discover", ...common(s), "--key-file", wrongKey, "--name", "alpha"]);
+    expect(wrong.code).not.toBe(0);
+    expect(target.requestCount()).toBe(0);
+    const sealed = JSON.parse(readFileSync(headerFile, "utf8"));
+    sealed.alpha.token.tag = "invalid";
+    writeFileSync(headerFile, JSON.stringify(sealed), { mode: 0o600 });
+    const invalid = await run(["discover", ...common(s), "--key-file", s.keyFile, "--name", "alpha"]);
+    expect(invalid.code).not.toBe(0);
+    expect(target.requestCount()).toBe(0);
+    writeFileSync(headerFile, JSON.stringify(originalHeaders), { mode: 0o600 });
+    const discovered = await run(["discover", ...common(s), "--key-file", s.keyFile, "--name", "alpha"]);
+    expect(discovered.code).toBe(0);
+    const manifest = join(s.root, "manifest.json");
+    writeFileSync(manifest, discovered.stdout);
+    const approveMissing = await run(["approve", ...common(s), "--name", "alpha", "--manifest-file", manifest]);
+    expect(approveMissing.code).not.toBe(0);
+    expect(target.requestCount()).toBe(3);
+    expect((await run(["approve", ...common(s), "--key-file", s.keyFile, "--name", "alpha", "--manifest-file", manifest])).code).toBe(0);
+  });
+
+  it.each([true, false])( "discovers through the SDK JSON and framed SSE transports", async (enableJsonResponse) => {
+    const s = state();
+    const target = await sdkTarget(enableJsonResponse);
+    onTestFinished(() => target.close());
+    expect((await run(["register", ...common(s), "--name", "sdk", "--url", target.url])).code).toBe(0);
+    const discovered = await run(["discover", ...common(s), "--name", "sdk"]);
+    expect(discovered.code).toBe(0);
+    expect(JSON.parse(discovered.stdout).tools).toHaveLength(1);
+    expect(target.protocolVersions).toContain("2025-06-18");
+  });
+
+  it("uses shared limits and own-property-safe target/header maps", async () => {
+    const s = state();
+    const url = "http://127.0.0.1:1234/mcp";
+    expect((await run(["register", ...common(s), "--name", "n".repeat(128), "--url", url])).code).toBe(0);
+    expect((await run(["register", ...common(s), "--name", "n".repeat(129), "--url", url])).code).not.toBe(0);
+    for (const name of ["__proto__", "constructor", "prototype"]) {
+      expect((await run(["register", ...common(s), "--name", name, "--url", url])).code).toBe(0);
+      expect((await run(["header", "set", ...common(s), "--key-file", s.keyFile, "--name", name, "--ref", "r".repeat(128), "--header", "authorization", "--value-stdin"], "synthetic\n")).code).toBe(0);
+      expect((await run(["header", "set", ...common(s), "--key-file", s.keyFile, "--name", name, "--ref", "r".repeat(129), "--header", "x", "--value-stdin"], "synthetic\n")).code).not.toBe(0);
+    }
+    const config = readLocalTargetConfig(s.stateDir);
+    expect(config.targets.map((target) => target.name)).toEqual(["n".repeat(128), "__proto__", "constructor", "prototype"]);
+    const stored = JSON.parse(readFileSync(join(s.stateDir, "target-headers.json"), "utf8"));
+    for (const name of ["__proto__", "constructor", "prototype"]) expect(Object.prototype.hasOwnProperty.call(stored, name)).toBe(true);
+  });
+
+  it("does not chmod a pathname after the atomic rename", async () => {
+    const s = state();
+    const victim = join(s.root, "victim.json");
+    writeFileSync(victim, "UNCHANGED", { mode: 0o644 });
+    const preload = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const real = fs.renameSync; fs.renameSync = (from, to) => { real(from, to); fs.unlinkSync(to); fs.symlinkSync(${JSON.stringify(victim)}, to); }; syncBuiltinESMExports();`;
+    const result = await run(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"], undefined, { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preload)}` });
+    expect(result.code).toBe(0);
+    expect(lstatSync(victim).mode & 0o777).toBe(0o644);
+  });
+
+  it("recovers a crashed lock without unlinking a live writer", async () => {
+    const s = state();
+    const hanging = createServer(() => {});
+    await new Promise<void>((resolve) => hanging.listen(0, "127.0.0.1", resolve));
+    const address = hanging.address();
+    if (!address || typeof address === "string") throw new Error("hanging target did not bind");
+    expect((await run(["register", ...common(s), "--name", "alpha", "--url", `http://127.0.0.1:${address.port}/mcp`])).code).toBe(0);
+    const first = start(["discover", ...common(s), "--name", "alpha", "--deadline-ms", "120000"]);
+    for (let attempt = 0; attempt < 100 && !existsSync(join(s.stateDir, ".target-config.lock")); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(join(s.stateDir, ".target-config.lock"))).toBe(true);
+    const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(second.child.exitCode).toBeNull();
+    first.child.kill("SIGKILL");
+    await first.done;
+    expect((await second.done).code).toBe(0);
+    expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name)).toEqual(["alpha", "beta"]);
+    await new Promise<void>((resolve) => hanging.close(() => resolve()));
   });
 });
