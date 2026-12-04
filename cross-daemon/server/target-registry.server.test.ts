@@ -94,6 +94,33 @@ describe("laptop target registry and executor", () => {
     expect(h.seen).toHaveLength(0);
   });
 
+  it("allows explicitly requested discovery for a disabled target, but not for missing credentials or removal", async () => {
+    const h = setup();
+    h.registry.register({ ...h.registry.get("local")!, name: "disabled", enabled: false });
+    await expect(h.executor.discover("disabled", undefined, { allowDisabled: true })).resolves.toEqual({ manifest, tools });
+    expect(h.seen.length).toBeGreaterThan(0);
+
+    const beforeMissing = h.seen.length;
+    h.registry.register({ ...h.registry.get("local")!, name: "missing-secret", enabled: false }, { discoveryAllowed: false });
+    await expect(h.executor.discover("missing-secret", undefined, { allowDisabled: true })).rejects.toMatchObject({ code: "unknown-registration" });
+    h.registry.remove("local");
+    await expect(h.executor.discover("local", undefined, { allowDisabled: true })).rejects.toMatchObject({ code: "unknown-registration" });
+    expect(h.seen.length).toBe(beforeMissing);
+  });
+
+  it("performs the final generation check immediately before a call send", async () => {
+    const h = setup();
+    await expect(h.executor.execute(request("tools/list"))).resolves.toMatchObject({ manifest, result: { tools } });
+    h.seen.length = 0;
+    let checks = 0;
+    h.registry.setBeforeDispatch(() => {
+      if (++checks === 2) queueMicrotask(() => queueMicrotask(() => h.registry.register({ ...h.registry.get("local")!, enabled: false })));
+    });
+    await expect(h.executor.execute(request("tools/call"))).rejects.toMatchObject({ code: "unknown-registration" });
+    expect(h.seen.map(({ q }) => q.method)).toEqual(["tools/list"]);
+    expect(h.registry.get("local")?.enabled).toBe(false);
+  });
+
   it("requires loopback URLs and maps target failures without leaking details", () => {
     expect(() => createTargetRegistry().register({ ...setup().registry.get("local")!, url: "https://example.test/SYNTHETIC_SECRET_CANARY" }))
       .toThrowError(TargetRegistryError);
@@ -149,6 +176,56 @@ describe("laptop target registry and executor", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(reply).toMatchObject({ status: "error", error: { code: "timeout" } });
     expect(calls).toBe(0);
+  });
+
+  it("propagates dispatch state through carrier timeout paths", async () => {
+    const slowMutation = setup({ onRequest: (q) => q.method === "tools/list"
+      ? rpc(q.id, { tools })
+      : new Promise<TargetFetchResponse>((resolve) => { setTimeout(() => resolve(rpc(q.id, { content: [] })), 300); }) });
+    const afterDispatch = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, targetRelayHandler(slowMutation.executor));
+    expect(slowMutation.seen.some(({ q }) => q.method === "tools/call")).toBe(true);
+    expect(afterDispatch).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: true } });
+
+    const beforeDispatch = setup({ onRequest: (q, init) => new Promise<TargetFetchResponse>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(rpc(q.id, { tools })), 60);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+    }) });
+    const beforeReply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 20, mutating: true, payload: request("tools/call") }, targetRelayHandler(beforeDispatch.executor));
+    expect(beforeDispatch.seen.some(({ q }) => q.method === "tools/call")).toBe(false);
+    expect(beforeReply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+
+    const list = setup({ onRequest: (q, init) => new Promise<TargetFetchResponse>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(rpc(q.id, { tools })), 60);
+      init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+    }) });
+    const listReply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/list", deadlineMs: 20, mutating: false, payload: request("tools/list") }, targetRelayHandler(list.executor));
+    expect(list.seen.some(({ q }) => q.method === "tools/call")).toBe(false);
+    expect(listReply).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+    await new Promise((resolve) => setTimeout(resolve, 320));
+
+    const block = (milliseconds: number) => { const end = Date.now() + milliseconds; while (Date.now() < end) {} };
+    const lateBefore = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 10, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.resetExecutionStarted();
+      block(30);
+      return null;
+    });
+    expect(lateBefore).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: false } });
+    const lateAfter = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 10, mutating: true, payload: request("tools/call") }, (request, context) => {
+      context?.markExecutionStarted();
+      block(30);
+      return request;
+    });
+    expect(lateAfter).toMatchObject({ status: "error", error: { code: "timeout", executionStarted: true } });
+    const errorBefore = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.resetExecutionStarted();
+      throw new Error("before dispatch");
+    });
+    expect(errorBefore).toMatchObject({ status: "error", error: { code: "handler-error", executionStarted: false } });
+    const errorAfter = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 100, mutating: true, payload: request("tools/call") }, (_request, context) => {
+      context?.markExecutionStarted();
+      throw new Error("after dispatch");
+    });
+    expect(errorAfter).toMatchObject({ status: "error", error: { code: "handler-error", executionStarted: true } });
   });
 
   it("enforces the shorter target deadline under a longer parent and bounds init waiters", async () => {
@@ -259,6 +336,24 @@ describe("laptop target registry and executor", () => {
     const reply = await handleRelayCarrierRequest({ protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION, requestId: randomUUID(), operation: "mcp.tools/call", deadlineMs: 1000, mutating: true, payload: request("tools/call") }, targetRelayHandler(h.executor));
     expect(writes).toBe(1);
     expect(reply).toMatchObject({ status: "error", error: { code: "outcome-unknown", executionStarted: true } });
+  });
+
+  it("preserves the sanitized oversize hint through the caller-facing carrier error", async () => {
+    let sends = 0;
+    const h = setup({ maxResponseBytes: 280, onRequest: (q) => q.method === "tools/list"
+      ? rpc(q.id, { tools })
+      : (sends += 1, rpc(q.id, { content: [{ type: "text", text: "x".repeat(155) }] })) });
+    const carrier = createRelayCarrier({
+      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientFactory: { create: () => ({
+        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(h.executor)),
+      }) },
+    });
+    const relayPeer = { serverId: "peer-1", name: "peer", link: "https://relay.test/peer", password: "test-only-password" };
+    await expect(carrier.call(relayPeer, "mcp.tools/call", request("tools/call"), { deadlineAt: Date.now() + 1000, mutating: true }))
+      .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)" });
+    expect(sends).toBe(1);
   });
 
   it("accepts stateless targets, serializes initialization, and reinitializes on JSON-RPC 404 expiry", async () => {

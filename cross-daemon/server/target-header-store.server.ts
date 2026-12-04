@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { z } from "zod";
 import { type PasswordSealer, sealedPasswordSchema } from "./password-sealer.server";
-import { readPrivateJson, writePrivateJson } from "./private-json.server";
+import { writePrivateJson } from "./private-json.server";
+import { readOwnerOnlyFile } from "./owner-only-file.server";
 
 export const TARGET_HEADERS_FILE = "target-headers.json";
 
@@ -10,7 +11,17 @@ const storedHeadersSchema = z.record(z.string(), z.record(z.string(), sealedPass
 // Target authorization values use the same daemon-key-backed sealer as relay passwords.
 export function createTargetHeaderStore(stateDir: string, sealer: PasswordSealer) {
   const file = join(stateDir, TARGET_HEADERS_FILE);
-  const readSealed = () => readPrivateJson(file, storedHeadersSchema, {});
+  const readSealed = () => {
+    let text: string | undefined;
+    try { text = readOwnerOnlyFile(file); } catch { return {}; }
+    if (text === undefined) return {};
+    try {
+      const parsed = storedHeadersSchema.safeParse(JSON.parse(text));
+      return parsed.success ? parsed.data : {};
+    } catch {
+      return {};
+    }
+  };
   const read = (name: string): Record<string, string> => {
     const target = readSealed()[name] ?? {};
     return Object.fromEntries(Object.entries(target).flatMap(([reference, sealed]) => {

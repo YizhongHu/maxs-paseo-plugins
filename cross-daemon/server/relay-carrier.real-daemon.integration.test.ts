@@ -4,7 +4,7 @@ import { createServer as createNetServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { loadavg } from "node:os";
 import { promisify } from "node:util";
@@ -20,6 +20,10 @@ import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-t
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import type { Peer } from "../shared/cross-daemon.shared";
+import { targetRegistrationConfigSchema } from "../shared/target-registry.shared";
+import { createPasswordSealer } from "./password-sealer.server";
+import { readDaemonSecretKey } from "./daemon-secret-key.server";
+import { createTargetHeaderStore } from "./target-header-store.server";
 import { targetManifestVersion } from "./target-registry.server";
 
 const execFile = promisify(execFileCallback);
@@ -255,13 +259,13 @@ async function invokePlugin(peer: { serverId: string; url: string }, method: str
   }
 }
 
-async function writeTargets(peer: { serverId: string; url: string }, targets: unknown[]): Promise<void> {
-  const current = await invokePlugin(peer, "settings.cross-daemon.read", {}) as { status: "ready"; revision: string; values: Record<string, unknown> };
-  if (current.status !== "ready") throw new Error("test settings were not ready");
-  await invokePlugin(peer, "settings.cross-daemon.write", {
-    revision: current.revision,
-    values: { ...current.values, targets },
-  });
+async function writeTargets(home: string, targets: unknown[]): Promise<void> {
+  const stateDir = resolve(home, "plugin-data", "cross-daemon");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const file = resolve(stateDir, "targets.json");
+  const parsedTargets = targets.map((target) => targetRegistrationConfigSchema.parse(target));
+  writeFileSync(file, JSON.stringify({ version: 1, targets: parsedTargets }, null, 2), { mode: 0o600 });
+  chmodSync(file, 0o600);
 }
 
 async function runInjectedProxy(server: unknown, toolName: string): Promise<{ tools: unknown[]; call: unknown }> {
@@ -446,13 +450,32 @@ describe("real isolated-daemon relay carrier", () => {
     await installCrossDaemon(homeA);
     await startDaemon(homeB, portB, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    const stateDirB = resolve(homeB, "plugin-data", "cross-daemon");
+    const targetFile = resolve(stateDirB, "targets.json");
+    const headerFile = resolve(stateDirB, "target-headers.json");
+    mkdirSync(stateDirB, { recursive: true, mode: 0o700 });
+    writeFileSync(targetFile, JSON.stringify({
+      version: 1,
+      targets: [{
+        name: "example-target",
+        url: "http://127.0.0.1:43123/mcp",
+        deadlineMs: 30_000,
+        maxRequestBytes: 262_144,
+        maxResponseBytes: 262_144,
+        manifest: null,
+        enabled: false,
+        headerRefs: { authorization: "example-token" },
+      }],
+    }, null, 2), { mode: 0o600 });
+    createTargetHeaderStore(stateDirB, createPasswordSealer(readDaemonSecretKey(homeB)))
+      .write("example-target", "example-token", "SYNTHETIC_SECRET_CANARY");
     await installCrossDaemon(homeB);
     const a = await pairing(homeA);
     const b = await pairing(homeB);
     const peer = { serverId: b.serverId, name: "target-b", link: b.url };
     const registered = { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} };
-    await writeTargets(a, [registered]);
-    // Settings writes reload the plugin asynchronously; let the replacement tool socket settle.
+    await writeTargets(homeA, [registered]);
+    // Allow the daemon to observe the replacement local file before the production hook runs.
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 5_000));
     const injection = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown; tools: unknown[] };
     expect(injection.server).toBeTruthy();
@@ -460,10 +483,10 @@ describe("real isolated-daemon relay carrier", () => {
     const injected = await runInjectedProxy(injection.server, "alpha_echo");
     expect(injected.tools).toEqual(alpha.tools);
     expect(injected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
-    await writeTargets(a, [{ ...registered, enabled: false }]);
+    await writeTargets(homeA, [{ ...registered, enabled: false }]);
     const disabledInjection = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown };
     expect(disabledInjection.server).toBeNull();
-    await writeTargets(a, [{ ...registered, manifest: null, enabled: true }]);
+    await writeTargets(homeA, [{ ...registered, manifest: null, enabled: false }]);
     const unpinned = await invokePlugin(a, "cross-daemon.test-injection-trigger", { peer, target: "test-alpha", provider: "claude" }) as { server: unknown };
     expect(unpinned.server).toBeNull();
     console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS tools=${injected.tools.length} schemas=exact disabled=no-server unpinned=no-server; exitCode=0`);
@@ -492,16 +515,30 @@ describe("real isolated-daemon relay carrier", () => {
     })();
     expect(disabledOutcome).toContain("target registration is unknown or disabled");
     expect(disabled.wasContacted()).toBe(false);
-    const policyOutcomes = await Promise.all(["create", "change", "enable"].map(async (action) => {
-      try {
-        await invokePlugin(a, "cross-daemon.test-target-policy", { peer, action });
-        return "unexpected-success";
-      } catch (error) {
-        return String(error);
-      }
-    }));
-    expect(policyOutcomes.every((outcome) => outcome.includes("relay carrier is unavailable"))).toBe(true);
-    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS create/change/enable=denied disabled=not-contacted; exitCode=0`);
+    const policyOutcomes: unknown[] = [];
+    for (const action of ["create", "change", "enable"] as const) {
+      policyOutcomes.push(await invokePlugin(a, "cross-daemon.test-target-policy", { peer, action }));
+    }
+    const targetBytesBefore = readFileSync(targetFile);
+    const targetMtimeBefore = statSync(targetFile, { bigint: true }).mtimeNs;
+    const headerBytesBefore = readFileSync(headerFile);
+    const headerMtimeBefore = statSync(headerFile, { bigint: true }).mtimeNs;
+    expect(policyOutcomes).toHaveLength(3);
+    for (const outcome of policyOutcomes) {
+      expect(outcome).toMatchObject({ writeStatus: "saved", resetStatus: "saved", restoreStatus: "saved", settingsRestored: true, removedRpcRejections: [true, true] });
+      expect(JSON.stringify(outcome)).not.toContain("43123");
+      expect(JSON.stringify(outcome)).not.toContain("SYNTHETIC_SECRET_CANARY");
+    }
+    const settingsRead = await invokePlugin(b, "settings.cross-daemon.read", {});
+    const settingsText = JSON.stringify(settingsRead);
+    expect(settingsText).not.toContain("43123");
+    expect(settingsText).not.toContain("SYNTHETIC_SECRET_CANARY");
+    expect(settingsText).not.toContain("example-target");
+    expect(readFileSync(targetFile)).toEqual(targetBytesBefore);
+    expect(statSync(targetFile, { bigint: true }).mtimeNs).toBe(targetMtimeBefore);
+    expect(readFileSync(headerFile)).toEqual(headerBytesBefore);
+    expect(statSync(headerFile, { bigint: true }).mtimeNs).toBe(headerMtimeBefore);
+    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS read=returned write=saved reset=saved restore=saved targetFields=stripped targetsFile=unchanged-bytes-and-mtime headerStore=unchanged-bytes-and-mtime removed-target-RPCs=absent disabled=not-contacted; exitCode=0`);
     const slowOutcome = await (async () => {
       try {
         return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow"))) };

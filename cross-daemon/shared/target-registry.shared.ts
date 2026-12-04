@@ -36,7 +36,7 @@ export const targetRegistrationConfigSchema = z.object({
   enabled: z.boolean().default(false),
   // Header names and opaque local references are safe to persist in settings. Values live in the sealed store.
   headerRefs: z.record(z.string().min(1).max(128), targetHeaderReferenceSchema).default({}),
-}).superRefine((registration, context) => {
+}).strict().superRefine((registration, context) => {
   if (registration.enabled && registration.manifest === null) {
     context.addIssue({ code: "custom", path: ["manifest"], message: "an enabled target must have an approved manifest" });
   }
@@ -58,7 +58,7 @@ export const targetRegistrationSchema = z.object({
   maxRequestBytes: z.number().int().positive().max(TARGET_REGISTRY_MAX_REQUEST_BYTES).default(TARGET_REGISTRY_MAX_REQUEST_BYTES),
   maxResponseBytes: z.number().int().positive().max(TARGET_REGISTRY_MAX_RESPONSE_BYTES).default(TARGET_REGISTRY_DEFAULT_RESPONSE_BYTES),
   enabled: z.boolean().default(true),
-  // Kept in the laptop-local registry and never included in a relay payload.
+  // Kept in the local registry and never included in a relay payload.
   headers: z.record(z.string(), z.string()).default({}),
 });
 export type TargetRegistration = z.output<typeof targetRegistrationSchema>;

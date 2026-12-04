@@ -278,7 +278,7 @@ That installs the npm package. To install from Git instead:
 `paseo plugin install https://github.com/maxwell-01/maxs-paseo-plugins.git:cross-daemon`.
 Update with `paseo plugin update cross-daemon`.
 
-## Laptop MCP targets
+## Local MCP targets
 
 The server-side `laptopTargetRegistry` is an in-process registry for named loopback HTTP MCP
 targets. A registration keeps its URL and authorization headers on the laptop; relay requests
@@ -308,32 +308,54 @@ the target's shorter registration deadline is combined with that parent context.
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
 password are the trust gate, as with the existing cross-daemon operations.
 
-The production population path is host-scoped `cross-daemon` settings. Each typed registration has
-a stable name, loopback HTTP URL, deadline and byte limits, an optional approved manifest pin, an
-`enabled` flag defaulting to `false`, and `headerRefs`. Header references name values in the sealed
-`target-headers.json` store; header values, URLs and ports remain laptop-local. A registration with
-no approved manifest cannot be enabled. The settings screen's **Discover** action calls the
-laptop-local discovery RPC, then saves the returned manifest as the explicit approval pin. A later
-tools/list mismatch is `manifest-drift` and remains unavailable until the user approves again.
-
-For documentation, a disabled local MCP example is:
+The production population path is an owner-only local file named `targets.json` in the plugin host
+data directory. It must be a regular file owned by the running user with mode `0600`; invalid files
+are rejected. The exact format is a versioned object with at most 32 `targets`:
 
 ```json
 {
-  "name": "example-target",
-  "url": "http://127.0.0.1:<port>/mcp",
-  "deadlineMs": 30000,
-  "maxRequestBytes": 262144,
-  "maxResponseBytes": 262144,
-  "manifest": null,
-  "enabled": false,
-  "headerRefs": { "authorization": "example-token" }
+  "version": 1,
+  "targets": [
+    {
+      "name": "example-target",
+      "url": "http://127.0.0.1:<port>/mcp",
+      "deadlineMs": 30000,
+      "maxRequestBytes": 262144,
+      "maxResponseBytes": 262144,
+      "manifest": null,
+      "enabled": false,
+      "headerRefs": { "authorization": "example-token" }
+    }
+  ]
 }
 ```
 
-This example is documentation only and is never contacted by the plugin. Discovery and header
-storage are local RPCs; the registered relay handler accepts only `mcp.tools/list` and
-`mcp.tools/call`. No relay call can create, change or enable a registration. The MCP SDK remains a
+`version` is currently `1`. Each registration has a unique stable `name` using letters, numbers,
+periods, underscores or hyphens; a loopback `http` or `https` `url`; positive integer
+`deadlineMs`, `maxRequestBytes` and `maxResponseBytes` limits; an optional `manifest` approval;
+`enabled`; and a map of outgoing header names to opaque `headerRefs`. The default deadline is 30
+seconds, the request cap is 256 KiB, and the reply cap is 256 KiB. `maxResponseBytes` may be raised
+per registration up to 4 MiB. A manifest is either `null` or an object with a 64-character
+lowercase SHA-256 `version` and a JSON `tools` array; `enabled: true` requires a non-null manifest.
+Unknown fields and invalid values fail closed.
+
+Each `headerRefs` value selects a secret in the owner-only sealed `target-headers.json` file. Its
+shape is `{ "target-name": { "reference": { "iv": "...", "tag": "...", "data": "..." } } }`;
+the `reference` is the opaque value from `headerRefs`, and the sealed object is written and opened
+with the daemon key. A missing, removed, or unreadable reference makes the registration unavailable
+and discovery makes zero target requests. Header values, URLs and ports stay in local host data and
+never travel in a relay payload. The plugin only reads `targets.json`; the separate local command
+workflow performs discovery, approval, enable/disable, and header-secret changes without echoing
+secret values. A later tools/list mismatch is `manifest-drift` and remains unavailable until the
+user approves again.
+
+The platform pairing link grants its holder broad daemon control. This local configuration boundary
+is defense-in-depth against accidental RPC misuse and secret exfiltration; it is not a guarantee
+against a malicious paired peer.
+
+This example is documentation only and is never contacted by the plugin. The registered relay
+handler accepts only `mcp.tools/list` and `mcp.tools/call`; no plugin or relay RPC can create,
+change, enable, re-pin, or read a registration URL or secret. The MCP SDK remains a
 devDependency used only by the isolated test server; the plugin runtime uses the handwritten client.
 
 ## License
