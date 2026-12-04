@@ -146,6 +146,7 @@ export interface RelayCarrierHandler {
 export interface RelayCarrierHandlerContext {
   deadlineAt: number;
   signal: AbortSignal;
+  executionStarted: boolean;
 }
 
 function wireBytes(value: unknown): number {
@@ -230,6 +231,9 @@ export async function handleRelayCarrierRequest(
   const handlerContext: RelayCarrierHandlerContext = {
     deadlineAt: handlerStartedAt + handlerBudget,
     signal: handlerController.signal,
+    // Generic handlers are conservatively considered started. Target handlers opt into
+    // precise pre-dispatch reporting and flip this immediately before a mutating send.
+    executionStarted: true,
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -237,7 +241,7 @@ export async function handleRelayCarrierRequest(
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         handlerController.abort();
-        reject(new RelayCarrierError("timeout", "relay carrier request deadline expired", request.requestId, undefined, true));
+        reject(new RelayCarrierError("timeout", "relay carrier request deadline expired", request.requestId, undefined, handlerContext.executionStarted));
       }, handlerBudget);
     });
     const payload = await Promise.race([handlerPromise, timeout]);
@@ -245,12 +249,12 @@ export async function handleRelayCarrierRequest(
     const parsedReply = relayCarrierReplySchema.parse(reply);
     assertReplySize(parsedReply);
     if (Date.now() - now >= request.deadlineMs) {
-      return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired", true);
+      return relayCarrierErrorReply(request.requestId, "timeout", "relay carrier request deadline expired", handlerContext.executionStarted);
     }
     return parsedReply;
   } catch (error) {
-    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? true, error.causeCode);
-    return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", true);
+    if (error instanceof RelayCarrierError) return relayCarrierErrorReply(request.requestId, error.code, error.message, error.executionStarted ?? handlerContext.executionStarted, error.causeCode);
+    return relayCarrierErrorReply(request.requestId, "handler-error", "relay carrier handler failed", handlerContext.executionStarted);
   } finally {
     if (timer) clearTimeout(timer);
     handlerController.abort();

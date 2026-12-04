@@ -32,6 +32,7 @@ class TargetSessionExpiredError extends Error {
 export interface TargetExecutionContext {
   deadlineAt: number;
   signal: AbortSignal;
+  executionStarted?: boolean;
 }
 
 interface DispatchPhase {
@@ -375,7 +376,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
     const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
     return {
-      context: { deadlineAt, signal: controller.signal },
+      context: { deadlineAt, signal: controller.signal, executionStarted: parent?.executionStarted },
       cleanup: (failed = false) => {
         clearTimeout(timer);
         if (parent) parent.signal.removeEventListener("abort", onParentAbort);
@@ -451,6 +452,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       // This synchronous check is deliberately adjacent to fetch: a disable after the request is
       // sent cannot recall it, so a mutating result after that point is outcome-unknown.
       if (!options.registry.isCurrent(target.name, snapshot.generation)) throw safeTargetError("unknown-registration");
+      if (mutating) context.executionStarted = true;
       phase.dispatched = true;
       response = await fetchTarget(target.url, { method: "POST", headers, body, signal: requestSignal.signal, redirect: "error" });
       if (response.status === 404 && method !== "initialize") {
@@ -640,6 +642,7 @@ export function targetRelayHandler(executor: TargetExecutor): RelayCarrierHandle
   return async (request, context?: RelayCarrierHandlerContext) => {
     if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
     const targetRequest = validateTargetRelayBinding(request);
+    if (context) context.executionStarted = false;
     try {
       return await executor.execute(targetRequest, context);
     } catch (error) {
