@@ -1091,6 +1091,17 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(configured.seenRequests.some(({ method }) => method === "tools/call")).toBe(false);
   });
 
+  it("reports an unknown mutation when switch-off follows target dispatch", async () => {
+    vi.resetModules();
+    let configured: ReturnType<typeof configuredPlugin> | undefined;
+    configured = configuredPlugin(configTarget({ enabled: true }), configTools, "", async (method) => {
+      if (method === "tools/call") await configured!.plugin.switchTo(off);
+    });
+    const reply = await configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true));
+    expect(reply).toMatchObject({ status: "error", error: { code: "outcome-unknown", executionStarted: true } });
+    expect(configured.seenRequests.some(({ method }) => method === "tools/call")).toBe(true);
+  });
+
   it("discards a session when the local registration URL changes", async () => {
     vi.resetModules();
     const first = configTarget({ enabled: true });

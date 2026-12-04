@@ -460,6 +460,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
       if (mutating) context.markExecutionStarted?.();
       phase.dispatched = true;
       response = await fetchTarget(target.url, { method: "POST", headers, body, signal: requestSignal.signal, redirect: "error" });
+      if (context.switchDisabled?.()) throw safeTargetError(mutating ? "outcome-unknown" : "unavailable", mutating);
       if (response.status === 404 && method !== "initialize") {
         requestController.abort();
         await discardResponse(response);
