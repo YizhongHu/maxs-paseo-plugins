@@ -9,7 +9,7 @@ const PROXY_FILE = "tool-proxy.cjs";
 // plugin over a local socket, so the tools' logic, and the message queue, live in the long-running
 // plugin process. The daemon evaluates plugin code in memory, so this function is written out as a
 // standalone script and must not reference anything outside itself.
-function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?: string }): void {
+function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?: string; expectedManifest?: string }): void {
   const net: typeof import("node:net") = require("node:net");
   const readline: typeof import("node:readline") = require("node:readline");
   const callerAgentId = process.env.PASEO_AGENT_ID ?? null;
@@ -69,7 +69,18 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
     } else if (message.method === "ping") {
       reply({});
     } else if (message.method === "tools/list") {
-      reply({ tools: settings.tools });
+      if (settings.target) {
+        const answer = await askPlugin({
+          type: "target-list",
+          target: settings.target,
+          ...(settings.expectedManifest ? { expectedManifest: settings.expectedManifest } : {}),
+          callerAgentId,
+        });
+        if (isRecord(answer.result)) reply(answer.result);
+        else reply({ content: [{ type: "text", text: String(answer.error ?? "The target did not return an MCP result") }], isError: true });
+      } else {
+        reply({ tools: settings.tools });
+      }
     } else if (message.method === "tools/call") {
       if (settings.target) {
         const tool = settings.tools.find((candidate) => isRecord(candidate) && candidate.name === params.name);
@@ -82,6 +93,7 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
           target: settings.target,
           name: params.name,
           arguments: params.arguments ?? {},
+          ...(settings.expectedManifest ? { expectedManifest: settings.expectedManifest } : {}),
           callerAgentId,
         });
         if (isRecord(answer.result)) reply(answer.result);
@@ -117,7 +129,7 @@ export function installToolProxy(stateDir: string, settings: { socketPath: strin
 
 export function installTargetProxy(
   stateDir: string,
-  settings: { socketPath: string; target: string; tools: readonly unknown[] },
+  settings: { socketPath: string; target: string; tools: readonly unknown[]; expectedManifest?: string },
 ): string {
   const safeName = settings.target.replace(/[^A-Za-z0-9._-]/g, "_");
   const proxyPath = join(stateDir, `target-proxy-${safeName}.cjs`);

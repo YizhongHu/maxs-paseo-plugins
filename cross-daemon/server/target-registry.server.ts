@@ -33,6 +33,7 @@ export interface TargetExecutionContext {
   deadlineAt: number;
   signal: AbortSignal;
   markExecutionStarted?: () => void;
+  beforeDispatch?: () => Promise<void> | void;
 }
 
 interface DispatchPhase {
@@ -376,7 +377,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
     const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
     return {
-      context: { deadlineAt, signal: controller.signal, markExecutionStarted: parent?.markExecutionStarted },
+      context: { deadlineAt, signal: controller.signal, markExecutionStarted: parent?.markExecutionStarted, beforeDispatch: parent?.beforeDispatch },
       cleanup: (failed = false) => {
         clearTimeout(timer);
         if (parent) parent.signal.removeEventListener("abort", onParentAbort);
@@ -449,6 +450,8 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     let response: TargetFetchResponse | undefined;
     try {
       await refreshCurrent(target.name, context);
+      await context.beforeDispatch?.();
+      assertDeadline(context);
       // This synchronous check is deliberately adjacent to fetch: a disable after the request is
       // sent cannot recall it, so a mutating result after that point is outcome-unknown.
       if (!options.registry.isCurrent(target.name, snapshot.generation)) throw safeTargetError("unknown-registration");
@@ -638,13 +641,15 @@ function validateTargetRelayBinding(request: { operation: string; mutating: bool
   return parsed.data;
 }
 
-export function targetRelayHandler(executor: TargetExecutor): RelayCarrierHandler {
+export function targetRelayHandler(executor: TargetExecutor, beforeDispatch?: () => Promise<void> | void): RelayCarrierHandler {
   return async (request, context?: RelayCarrierHandlerContext) => {
     if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
     const targetRequest = validateTargetRelayBinding(request);
     if (context) context.resetExecutionStarted();
+    await beforeDispatch?.();
     try {
-      return await executor.execute(targetRequest, context);
+      const targetContext = context && beforeDispatch ? { ...context, beforeDispatch } : context;
+      return await executor.execute(targetRequest, targetContext);
     } catch (error) {
       if (error instanceof TargetRegistryError) {
         const code = error.executionStarted && error.code !== "outcome-unknown" ? "outcome-unknown" : error.code;

@@ -28,13 +28,26 @@ import { installTargetProxy, installToolProxy } from "./tool-proxy.server";
 import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
-import { relayCarrierRpc, relayCarrierTestInjectionTrigger, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
-import { createRemoteTargetClient, targetRelayHandler, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
-import type { TargetRequest } from "../shared/target-registry.shared";
+import { createRemoteTargetClient, targetRelayHandler, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
+import { targetManifestSchema, targetResponseSchema } from "../shared/target-registry.shared";
 import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
+import { readRemoteTargetManifests, writeRemoteTargetManifests, type RemoteTargetManifest } from "./remote-target-manifests.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
+const REMOTE_TARGET_DISCOVERY_BUDGET_MS = 2_500;
+
+function remoteTargetKey(peer: string, target: string): string {
+  return `remote-${peer}-${target}`.replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+function remoteTargetManifest(value: unknown): RemoteTargetManifest["manifest"] | undefined {
+  const response = targetResponseSchema.safeParse(value);
+  if (!response.success || typeof response.data.result !== "object" || response.data.result === null || !Array.isArray(Reflect.get(response.data.result, "tools"))) return undefined;
+  const manifest = targetManifestSchema.safeParse({ version: response.data.manifest, tools: Reflect.get(response.data.result, "tools") });
+  return manifest.success ? manifest.data : undefined;
+}
 
 interface CrossDaemonDependencies {
   readOwnPeer(relayEnabled: boolean): Promise<Peer | null>;
@@ -45,12 +58,13 @@ interface CrossDaemonDependencies {
   relayHandler?: RelayCarrierHandler;
   targetExecutor?: TargetExecutor;
   targetRegistry?: TargetRegistry;
+  remoteTargetClient?: RemoteTargetClient;
 }
 
 function startToolServer(
   stateDir: string,
   { peers, peerPasswords }: PasswordStores,
-  { cli, ownDaemon, targetExecutor, targetCall }: Pick<CrossDaemonDependencies, "cli" | "ownDaemon" | "targetExecutor"> & { targetCall?: TargetCall },
+  { cli, ownDaemon, targetCall }: Pick<CrossDaemonDependencies, "cli" | "ownDaemon"> & { targetCall?: TargetCall },
 ) {
   const queue = createMessageQueue(stateDir);
   const watches = createWatchList(stateDir);
@@ -59,7 +73,7 @@ function startToolServer(
   const lifecycle = createAgentLifecycle({ cli, watches, startedAgents: createStartedAgents(stateDir) });
   const tools = createTools({ readPeers, cli, messenger, lifecycle, ownDaemon });
   const socketPath = join(stateDir, "tools.sock");
-  const stopServing = serveTools(socketPath, tools, targetExecutor, targetCall);
+  const stopServing = serveTools(socketPath, tools, undefined, targetCall);
   const stopDelivering = startDeliveryWorker(messenger, DELIVERY_INTERVAL_MS);
   const proxyPath = installToolProxy(stateDir, { socketPath, tools: tools.definitions });
   const stop = () => {
@@ -69,28 +83,37 @@ function startToolServer(
   return {
     launch: { command: process.execPath, proxyPath },
     toolNames: tools.definitions.map((tool) => tool.name),
-    targetProxy: (target: string, targetTools: readonly unknown[]) => installTargetProxy(stateDir, { socketPath, target, tools: targetTools }),
+    targetProxy: (target: string, targetTools: readonly unknown[], expectedManifest?: string) => installTargetProxy(stateDir, { socketPath, target, tools: targetTools, expectedManifest }),
     stop,
   };
 }
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
   let testPeer: Peer | undefined;
-  let testInjectionPeer: Peer | undefined;
-  const testTargetCall: TargetCall | undefined = process.env.PASEO_CROSS_DAEMON_TEST_INJECTION === "1"
-    ? async (request: TargetRequest) => {
-        if (!testInjectionPeer) throw new Error("injection peer is not configured");
-        if (request.kind !== "tools/call") throw new Error("injection accepts calls only");
-        const remote = createRemoteTargetClient(createRelayCarrier());
-        return await remote.callTool(testInjectionPeer, request.request.target, request.request.name, request.request.arguments) as { result: unknown };
+  const remoteTargetBindings = new Map<string, { peer?: Peer; target: string; manifest: RemoteTargetManifest["manifest"] }>();
+  const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon,
+    targetCall: async (request, _callerAgentId) => {
+      if (switchedOnSettings(await settings.read()) === null) {
+        throw new RelayCarrierError("unavailable", "remote target forwarding is unavailable", undefined, undefined, false);
       }
-    : undefined;
-  const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon, targetExecutor, targetCall: testTargetCall }));
+      const binding = remoteTargetBindings.get(request.request.target);
+      if (!binding) throw new RelayCarrierError("unknown-registration", "remote target is unknown or disabled", undefined, undefined, false);
+      if (request.request.expectedManifest && request.request.expectedManifest !== binding.manifest.version) {
+        throw new RelayCarrierError("manifest-drift", "remote target manifest changed", undefined, undefined, false);
+      }
+      if (!binding.peer) throw new RelayCarrierError("unavailable", "remote target peer is unavailable", undefined, undefined, false);
+      const remote = remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier());
+      const expectedManifest = binding.manifest.version;
+      return request.kind === "tools/list"
+        ? await remote.listTools(binding.peer, binding.target, expectedManifest) as { manifest: string; result: unknown }
+        : await remote.callTool(binding.peer, binding.target, request.request.name, request.request.arguments, expectedManifest) as { manifest: string; result: unknown };
+    },
+  }));
   toolServer.catch((error: unknown) => console.error("cross-daemon: the tool server did not start", error));
   const configuredTargetNames = new Set<string>();
   const syncConfiguredTargets = async () => {
@@ -138,6 +161,54 @@ export function registerCrossDaemon(
   };
   const refreshConfiguredTargets = async (_name = "") => { await syncConfiguredTargets(); };
   targetRegistry?.setBeforeDispatch(refreshConfiguredTargets);
+  const refreshRemoteTargets = async (): Promise<RemoteTargetManifest[]> => {
+    const switchedOn = switchedOnSettings(await settings.read());
+    if (!switchedOn) {
+      remoteTargetBindings.clear();
+      return [];
+    }
+    const dir = await stateDir;
+    const cached = readRemoteTargetManifests(dir);
+    const opened = await stores;
+    const peers = withPeerPasswords(opened.peers.read(), opened.peerPasswords.read());
+    const deadlineAt = Date.now() + REMOTE_TARGET_DISCOVERY_BUDGET_MS;
+    const entries = await Promise.all(switchedOn.remoteTargets.map(async (selection) => {
+      const key = remoteTargetKey(selection.peer, selection.target);
+      const cachedEntry = cached.find((entry) => entry.key === key && entry.peer === selection.peer && entry.target === selection.target);
+      const peer = peers.find((candidate) => candidate.serverId === selection.peer || candidate.name === selection.peer);
+      if (!peer) {
+        if (cachedEntry) console.warn(`cross-daemon: remote target ${selection.target} is unavailable; using its cached manifest`);
+        else console.warn(`cross-daemon: remote target ${selection.target} has no reachable peer or cached manifest`);
+        return cachedEntry;
+      }
+      try {
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) throw new RelayCarrierError("timeout", "remote target discovery deadline expired", undefined, undefined, false);
+        const discovered = remoteTargetManifest(await (remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier(), remaining)).listTools(peer, selection.target));
+        if (!discovered) throw new RelayCarrierError("unavailable", "remote target discovery reply was invalid", undefined, undefined, false);
+        return { key, peer: selection.peer, target: selection.target, manifest: discovered };
+      } catch (error) {
+        if (error instanceof RelayCarrierError && (error.code === "unknown-registration" || error.code === "manifest-drift")) {
+          console.warn(`cross-daemon: remote target ${selection.target} is no longer approved`);
+          return undefined;
+        }
+        if (cachedEntry) {
+          console.warn(`cross-daemon: remote target ${selection.target} discovery failed; using its cached manifest`);
+          return cachedEntry;
+        }
+        console.warn(`cross-daemon: remote target ${selection.target} discovery failed; no server was injected`);
+        return undefined;
+      }
+    }));
+    const valid = entries.filter((entry): entry is RemoteTargetManifest => entry !== undefined);
+    remoteTargetBindings.clear();
+    for (const entry of valid) {
+      const peer = peers.find((candidate) => candidate.serverId === entry.peer || candidate.name === entry.peer);
+      remoteTargetBindings.set(entry.key, { peer, target: entry.target, manifest: entry.manifest });
+    }
+    writeRemoteTargetManifests(dir, valid);
+    return valid;
+  };
   const dropPeersNotAllowed = async () => {
     const { peers } = await stores;
     const switchedOnValues = switchedOnSettings(await settings.read());
@@ -166,7 +237,12 @@ export function registerCrossDaemon(
       console.error(`cross-daemon: relay carrier ${code}`);
       return relayCarrierErrorReply(requestId, code, "relay carrier version preflight failed");
     }
-    const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor) : undefined;
+    const ensureTargetRelayEnabled = async () => {
+      if (switchedOnSettings(await settings.read()) === null) {
+        throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
+      }
+    };
+    const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor, ensureTargetRelayEnabled) : undefined;
     const handler = targetHandler || relayHandler
       ? async (request: Parameters<RelayCarrierHandler>[0], context: Parameters<RelayCarrierHandler>[1]) => {
           if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
@@ -247,40 +323,20 @@ export function registerCrossDaemon(
     try {
       const { launch, toolNames, targetProxy } = await toolServer;
       const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
-      if (targetExecutor && targetRegistry) {
-        const configs = await syncConfiguredTargets();
-        for (const config of configs) {
-          const registered = targetRegistry.get(config.name);
-          if (!registered?.enabled || !config.manifest) continue;
-          targetServers.push({
-            name: config.name,
-            command: launch.command,
-            proxyPath: targetProxy(config.name, config.manifest.tools),
-            tools: config.manifest.tools,
-          });
-        }
+      const manifests = await refreshRemoteTargets();
+      for (const entry of manifests) {
+        targetServers.push({
+          name: entry.key,
+          command: launch.command,
+          proxyPath: targetProxy(entry.key, entry.manifest.tools, entry.manifest.version),
+          tools: entry.manifest.tools,
+        });
       }
       return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers) };
     } catch {
       return request;
     }
   };
-
-  if (process.env.PASEO_CROSS_DAEMON_TEST_INJECTION === "1") {
-    server.handle(relayCarrierTestInjectionTrigger, async ({ peer, target, provider }) => {
-      const offer = parseConnectionOfferFromUrl(peer.link);
-      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
-      if (testInjectionPeer && (testInjectionPeer.serverId !== peer.serverId || testInjectionPeer.link !== peer.link || testInjectionPeer.password !== peer.password)) {
-        throw new RelayCarrierError("unavailable", "test peer is not the configured paired peer");
-      }
-      testInjectionPeer = peerSchema.parse(testInjectionPeer ?? peer);
-      const configs = await syncConfiguredTargets();
-      const manifest = configs.find((candidate) => candidate.name === target)?.manifest ?? null;
-      const prepared = await prepareAgentRequest({ config: { provider, cwd: "/" } });
-      const serverConfig = prepared.config.mcpServers?.[`relay-${target}`];
-      return { server: serverConfig ? JSON.parse(JSON.stringify(serverConfig)) : null, tools: manifest?.tools ?? [] };
-    });
-  }
 
   // A plugin fault must not stop agents being created: they start without the cross-daemon tools.
   server.before("agent.create", async ({ request }) => prepareAgentRequest(request));

@@ -4,13 +4,18 @@ import { z } from "zod";
 export const crossDaemonSettings = defineSettings({
   id: "cross-daemon",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: z.object({
     enabled: z.boolean().default(false),
     // For each peer with no entry in peerAccess. "allowed" keeps links made before per-peer access working.
     defaultPeerAccess: z.enum(["allowed", "blocked"]).default("allowed"),
     // A direction left unset follows defaultPeerAccess.
     peerAccess: z.record(z.string(), z.object({ inbound: z.boolean().optional(), outbound: z.boolean().optional() })).default({}),
+    // Caller-side target selectors contain names only; links, URLs and secrets stay in local stores.
+    remoteTargets: z.array(z.object({
+      peer: z.string().min(1).max(256),
+      target: z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/),
+    }).strict()).max(32).default([]),
   }),
   migrate: (values) => (typeof values === "object" && values !== null ? values : {}),
 });

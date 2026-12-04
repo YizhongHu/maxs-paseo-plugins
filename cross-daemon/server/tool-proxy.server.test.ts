@@ -83,7 +83,9 @@ describe("tool proxy started by an agent", () => {
     stops.push(serveTools(socketPath, echoTools, {
       execute: async (request) => {
         calls.push(request);
-        return { manifest: "0".repeat(64), result: { content: [{ type: "text", text: "approved" }] } };
+        return request.kind === "tools/list"
+          ? { manifest: "0".repeat(64), result: { tools } }
+          : { manifest: "0".repeat(64), result: { content: [{ type: "text", text: "approved" }] } };
       },
       discover: async () => ({ manifest: "0".repeat(64), tools }),
     }));
@@ -95,8 +97,9 @@ describe("tool proxy started by an agent", () => {
       .resolves.toMatchObject({ result: { content: [{ text: "approved" }] } });
     await expect(proxy.request("tools/call", { name: "not-listed", arguments: {} }))
       .resolves.toMatchObject({ error: { code: -32602 } });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" } } });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ kind: "tools/list", request: { target: "approved" } });
+    expect(calls[1]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" } } });
   });
 
   it("answers a line that is not JSON with a parse error instead of dying", async () => {

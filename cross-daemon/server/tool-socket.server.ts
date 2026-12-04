@@ -20,25 +20,32 @@ const targetCallSchema = z.object({
   target: z.string().min(1),
   name: z.string().min(1),
   arguments: z.unknown(),
+  expectedManifest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   callerAgentId: z.string().nullable(),
 });
+const targetListSchema = z.object({
+  type: z.literal("target-list"),
+  target: z.string().min(1),
+  expectedManifest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  callerAgentId: z.string().nullable(),
+});
+const targetSocketRequestSchema = z.discriminatedUnion("type", [targetCallSchema, targetListSchema]);
 
-export type TargetCall = (request: TargetRequest, callerAgentId: string | null) => Promise<{ result: unknown }>;
+export type TargetCall = (request: TargetRequest, callerAgentId: string | null) => Promise<{ manifest: string; result: unknown }>;
 
 async function answer(tools: Tools, targetExecutor: TargetExecutor | undefined, targetCall: TargetCall | undefined, body: string): Promise<unknown> {
   const parsed = JSON.parse(body) as unknown;
-  const targetRequest = targetCallSchema.safeParse(parsed);
+  const targetRequest = targetSocketRequestSchema.safeParse(parsed);
   if (targetRequest.success) {
     if (!targetExecutor && !targetCall) return { error: "Target forwarding is unavailable" };
     try {
-      const request = {
-        kind: "tools/call",
-        request: { target: targetRequest.data.target, name: targetRequest.data.name, arguments: targetRequest.data.arguments },
-      } as const;
+      const request = targetRequest.data.type === "target-list"
+        ? { kind: "tools/list" as const, request: { target: targetRequest.data.target, ...(targetRequest.data.expectedManifest ? { expectedManifest: targetRequest.data.expectedManifest } : {}) } }
+        : { kind: "tools/call" as const, request: { target: targetRequest.data.target, name: targetRequest.data.name, arguments: targetRequest.data.arguments, ...(targetRequest.data.expectedManifest ? { expectedManifest: targetRequest.data.expectedManifest } : {}) } };
       const result = targetCall
         ? await targetCall(request, targetRequest.data.callerAgentId)
         : await targetExecutor!.execute(request);
-      return { result: result.result };
+      return { manifest: result.manifest, result: result.result };
     } catch (error) {
       return { error: error instanceof Error ? error.message : "Target forwarding failed" };
     }

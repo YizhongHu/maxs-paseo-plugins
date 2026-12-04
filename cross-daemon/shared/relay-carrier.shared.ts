@@ -98,18 +98,3 @@ export const relayCarrierTestPolicyTrigger = defineRpc({
   output: z.unknown(),
 });
 
-// Narrow, opt-in injection qualification hook. It reuses the production agent.create
-// preparation path and is enabled only in isolated integration daemons.
-export const relayCarrierTestInjectionTrigger = defineRpc({
-  name: "cross-daemon.test-injection-trigger",
-  input: z.object({
-    peer: peerSchema,
-    target: z.literal("test-alpha"),
-    provider: z.string().min(1),
-  }).strict(),
-  output: z.object({
-    server: z.record(z.string(), z.json()).nullable(),
-    tools: z.array(z.json()),
-  }),
-});
-
