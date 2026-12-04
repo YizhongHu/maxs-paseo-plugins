@@ -9,41 +9,68 @@ const PROXY_FILE = "tool-proxy.cjs";
 // plugin over a local socket, so the tools' logic, and the message queue, live in the long-running
 // plugin process. The daemon evaluates plugin code in memory, so this function is written out as a
 // standalone script and must not reference anything outside itself.
-function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?: string }): void {
+function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?: string; expectedManifest?: string }): void {
   const net: typeof import("node:net") = require("node:net");
-  const readline: typeof import("node:readline") = require("node:readline");
   const callerAgentId = process.env.PASEO_AGENT_ID ?? null;
+  const maxLineBytes = 256 * 1024;
+  const maxReplyBytes = 4 * 1024 * 1024 + 64 * 1024;
   // Above a send's worst case: three CLI calls of up to 90 s each, plus waiting for another send.
   const pluginTimeoutMs = 360_000;
 
   const askPlugin = (request: object) =>
     new Promise<Record<string, unknown>>((resolve) => {
       let reply = "";
+      let replyBytes = 0;
+      let settled = false;
       const socket = net.createConnection(settings.socketPath);
       socket.setEncoding("utf8");
       socket.setTimeout(pluginTimeoutMs, () => {
+        if (settled) return;
+        settled = true;
         socket.destroy();
         resolve({ error: `The cross-daemon plugin did not answer within ${pluginTimeoutMs / 1000} s. A message may still be delivered; check before sending again.` });
       });
       socket.on("data", (chunk: string) => {
+        if (settled) return;
+        replyBytes += Buffer.byteLength(chunk, "utf8");
+        if (replyBytes > maxReplyBytes) {
+          settled = true;
+          socket.destroy();
+          resolve({ error: "The cross-daemon plugin reply exceeds the size limit" });
+          return;
+        }
         reply += chunk;
       });
       socket.on("end", () => {
+        if (settled) return;
+        settled = true;
         try {
           resolve(JSON.parse(reply));
         } catch {
           resolve({ error: `Unreadable reply from the cross-daemon plugin: ${reply.slice(0, 200)}` });
         }
       });
-      socket.on("error", (error: Error) => resolve({ error: `The cross-daemon plugin is not running: ${error.message}` }));
+      socket.on("error", (error: Error) => {
+        if (settled) return;
+        settled = true;
+        resolve({ error: `The cross-daemon plugin is not running: ${error.message}` });
+      });
       socket.end(JSON.stringify(request));
     });
 
   const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
-  const send = (message: object) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  const send = (message: object) => {
+    const encoded = JSON.stringify(message);
+    if (Buffer.byteLength(encoded, "utf8") <= maxReplyBytes) {
+      process.stdout.write(`${encoded}\n`);
+      return;
+    }
+    const id = isRecord(message) ? message.id ?? null : null;
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "Reply exceeds size limit" } })}\n`);
+  };
   const fail = (id: unknown, code: number, message: string) => send({ jsonrpc: "2.0", id, error: { code, message } });
 
-  readline.createInterface({ input: process.stdin }).on("line", async (line: string) => {
+  const processLine = async (line: string) => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -69,7 +96,18 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
     } else if (message.method === "ping") {
       reply({});
     } else if (message.method === "tools/list") {
-      reply({ tools: settings.tools });
+      if (settings.target) {
+        const answer = await askPlugin({
+          type: "target-list",
+          target: settings.target,
+          ...(settings.expectedManifest ? { expectedManifest: settings.expectedManifest } : {}),
+          callerAgentId,
+        });
+        if (isRecord(answer.result)) reply(answer.result);
+        else reply({ content: [{ type: "text", text: String(answer.error ?? "The target did not return an MCP result") }], isError: true });
+      } else {
+        reply({ tools: settings.tools });
+      }
     } else if (message.method === "tools/call") {
       if (settings.target) {
         const tool = settings.tools.find((candidate) => isRecord(candidate) && candidate.name === params.name);
@@ -82,6 +120,7 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
           target: settings.target,
           name: params.name,
           arguments: params.arguments ?? {},
+          ...(settings.expectedManifest ? { expectedManifest: settings.expectedManifest } : {}),
           callerAgentId,
         });
         if (isRecord(answer.result)) reply(answer.result);
@@ -98,6 +137,33 @@ function toolProxyMain(settings: { socketPath: string; tools: unknown[]; target?
       reply({ content: [{ type: "text", text }], isError: answer.isError === true || answer.error !== undefined });
     } else {
       fail(message.id, -32601, `Method not found: ${String(message.method)}`);
+    }
+  };
+
+  let line = "";
+  let lineBytes = 0;
+  let lineTooLarge = false;
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf("\n", start);
+      const piece = newline < 0 ? chunk.slice(start) : chunk.slice(start, newline);
+      const pieceBytes = Buffer.byteLength(piece, "utf8");
+      if (!lineTooLarge) {
+        if (lineBytes + pieceBytes > maxLineBytes) lineTooLarge = true;
+        else {
+          line += piece;
+          lineBytes += pieceBytes;
+        }
+      }
+      if (newline < 0) break;
+      if (lineTooLarge) fail(null, -32600, "Request line exceeds size limit");
+      else void processLine(line);
+      line = "";
+      lineBytes = 0;
+      lineTooLarge = false;
+      start = newline + 1;
     }
   });
 }
@@ -117,7 +183,7 @@ export function installToolProxy(stateDir: string, settings: { socketPath: strin
 
 export function installTargetProxy(
   stateDir: string,
-  settings: { socketPath: string; target: string; tools: readonly unknown[] },
+  settings: { socketPath: string; target: string; tools: readonly unknown[]; expectedManifest?: string },
 ): string {
   const safeName = settings.target.replace(/[^A-Za-z0-9._-]/g, "_");
   const proxyPath = join(stateDir, `target-proxy-${safeName}.cjs`);

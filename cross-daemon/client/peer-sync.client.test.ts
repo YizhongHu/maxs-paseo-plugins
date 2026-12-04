@@ -157,7 +157,7 @@ describe("createDaemonPort", () => {
       return { status: "saved", revision: "r2" };
     }) as unknown as PluginClientContext["rpc"];
     await createDaemonPort(rpc).setSwitch(true);
-    expect(written).toEqual([{ enabled: true, ...access }]);
+    expect(written).toEqual([{ enabled: true, ...access, remoteTargets: [] }]);
   });
 
   it("refuses to flip the switch over settings it cannot read, rather than reset them", async () => {

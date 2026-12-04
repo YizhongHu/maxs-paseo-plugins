@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { withCrossDaemonTools } from "./agent-injection.server";
+import { withCrossDaemonTools, type ProviderMetadata } from "./agent-injection.server";
 
 const launch = { command: "/usr/local/bin/node", proxyPath: "/home/p/.paseo/plugin-data/cross-daemon/tool-proxy.cjs" };
+const accountProviders: ProviderMetadata = {
+  "claude-account": { extends: "claude" },
+  "codex-account": { extends: "codex" },
+  antigravity: { extends: "acp" },
+};
 
 describe("withCrossDaemonTools", () => {
   it("gives a Claude agent the cross-daemon tool server", () => {
@@ -37,11 +42,16 @@ describe("withCrossDaemonTools", () => {
     }
   });
 
-  it("follows account profile IDs and the alternate MCP-capable provider", () => {
-    for (const provider of ["claude-c3e7b5a52dde", "codex-fcf50c3caa72", "antigravity"]) {
-      const config = withCrossDaemonTools({ provider, cwd: "/repo" }, launch, ["list_daemons"]);
+  it("follows daemon-resolved account and ACP provider metadata", () => {
+    for (const provider of ["claude-account", "codex-account", "antigravity"]) {
+      const config = withCrossDaemonTools({ provider, cwd: "/repo" }, launch, ["list_daemons"], [], accountProviders);
       expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
     }
+  });
+
+  it("rejects a lookalike provider that is absent from daemon metadata", () => {
+    const original = { provider: "codex-imaginary", cwd: "/repo" };
+    expect(withCrossDaemonTools(original, launch, ["list_daemons"], [], accountProviders)).toBe(original);
   });
 
   it("adds one server per enabled registration with exact discovered tools and approvals", () => {
