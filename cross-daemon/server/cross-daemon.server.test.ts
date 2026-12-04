@@ -10,7 +10,7 @@ import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../sha
 import { RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
 import { TARGET_REGISTRY_MAX_RESPONSE_BYTES, targetRegistrationConfigSchema, type TargetRegistrationConfig } from "../shared/target-registry.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
-import { createHostDaemonClient, createRelayCarrier, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import { createHostDaemonClient, createRelayCarrier, RelayCarrierError, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 import { createPasswordSealer } from "./password-sealer.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
@@ -848,14 +848,14 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(configured.seenRequests).toHaveLength(0);
   });
 
-  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient) {
+  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient, stateDirOverride?: Promise<string>) {
     const tools = [{ name: "lookup", description: "Read", inputSchema: { type: "object", properties: { id: { type: "string" } } } }];
     const manifest = targetManifestVersion(tools);
     const remoteTargetClient: RemoteTargetClient = client ?? {
       listTools: async () => ({ manifest, result: { tools } }),
       callTool: async (_peer, _target, name, args) => ({ manifest, result: { content: [{ type: "text", text: JSON.stringify({ name, args }) }] } }),
     };
-    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), [tower], undefined, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient }) };
+    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), [tower], stateDirOverride, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient }) };
   }
 
   it("discovers a peer registration through the production agent.create entrypoint", async () => {
@@ -913,6 +913,41 @@ describe("registered target configuration through the production RPC entrypoint"
     await plugin.createAgent({ provider: "claude", cwd: "/repo" });
     await expect(plugin.callTarget("remote-tower-example-target", "lookup", {}, manifest))
       .resolves.toMatchObject({ error: "remote target manifest changed" });
+  });
+
+  it("invalidates a running proxy after the peer removes its registration", async () => {
+    vi.resetModules();
+    let removed = false;
+    const client: RemoteTargetClient = {
+      listTools: async () => {
+        if (removed) throw new RelayCarrierError("unknown-registration", "remote target is unknown or disabled");
+        const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+        return { manifest: targetManifestVersion(tools), result: { tools } };
+      },
+      callTool: async () => ({ manifest: "0".repeat(64), result: { content: [] } }),
+    };
+    const { plugin, manifest } = remotePlugin([{ peer: "tower", target: "example-target" }], client);
+    await plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    removed = true;
+    await plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    await expect(plugin.callTarget("remote-tower-example-target", "lookup", {}, manifest))
+      .resolves.toMatchObject({ error: "remote target is unknown or disabled" });
+  });
+
+  it("uses a persisted manifest when discovery is temporarily unavailable", async () => {
+    vi.resetModules();
+    const first = remotePlugin();
+    await first.plugin.createAgent({ provider: "claude", cwd: "/repo" });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unavailable: RemoteTargetClient = {
+      listTools: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
+      callTool: async () => { throw new RelayCarrierError("unavailable", "remote target is unavailable"); },
+    };
+    const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
+    const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
+    expect(created.config.mcpServers?.["relay-remote-tower-example-target"]).toBeDefined();
+    expect(warning.mock.calls.flat().join("\n")).toContain("using its cached manifest");
+    warning.mockRestore();
   });
 
   it("injects multiple peer registrations without collapsing their tool surfaces", async () => {
@@ -1042,6 +1077,17 @@ describe("registered target configuration through the production RPC entrypoint"
     });
     const reply = await configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true));
     expect(reply).toMatchObject({ status: "error", error: { code: "unknown-registration", executionStarted: false } });
+    expect(configured.seenRequests.some(({ method }) => method === "tools/call")).toBe(false);
+  });
+
+  it("rechecks the daemon switch before dispatching a target call", async () => {
+    vi.resetModules();
+    let configured: ReturnType<typeof configuredPlugin> | undefined;
+    configured = configuredPlugin(configTarget({ enabled: true }), configTools, "", async (method) => {
+      if (method === "tools/list") await configured!.plugin.switchTo(off);
+    });
+    const reply = await configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/call", { kind: "tools/call", request: { target: "example-target", name: "echo", arguments: {} } }, true));
+    expect(reply).toMatchObject({ status: "error", error: { code: "unavailable", executionStarted: false } });
     expect(configured.seenRequests.some(({ method }) => method === "tools/call")).toBe(false);
   });
 

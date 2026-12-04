@@ -96,6 +96,7 @@ export function registerCrossDaemon(
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
   let testPeer: Peer | undefined;
   const remoteTargetBindings = new Map<string, { peer?: Peer; target: string; manifest: RemoteTargetManifest["manifest"] }>();
+  let targetSwitchAbort = new AbortController();
   const toolServer = Promise.all([stateDir, stores]).then(([dir, opened]) => startToolServer(dir, opened, { cli, ownDaemon,
     targetCall: async (request, _callerAgentId) => {
       if (switchedOnSettings(await settings.read()) === null) {
@@ -242,7 +243,7 @@ export function registerCrossDaemon(
         throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
       }
     };
-    const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor, ensureTargetRelayEnabled) : undefined;
+    const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor, ensureTargetRelayEnabled, targetSwitchAbort.signal) : undefined;
     const handler = targetHandler || relayHandler
       ? async (request: Parameters<RelayCarrierHandler>[0], context: Parameters<RelayCarrierHandler>[1]) => {
           if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
@@ -401,6 +402,8 @@ export function registerCrossDaemon(
   dropPeersNotAllowed().catch((error: unknown) => console.error("cross-daemon: could not drop peers at start", error));
   refreshConfiguredTargets().catch((error: unknown) => console.error("cross-daemon: could not load target registrations", error));
   const unsubscribe = settings.subscribe(async (state) => {
+    if (switchedOnSettings(state) === null) targetSwitchAbort.abort();
+    else if (targetSwitchAbort.signal.aborted) targetSwitchAbort = new AbortController();
     await dropPeersNotAllowed();
   });
   return async () => {

@@ -89,7 +89,7 @@ describe("tool proxy started by an agent", () => {
       },
       discover: async () => ({ manifest: "0".repeat(64), tools }),
     }));
-    const proxy = startProxy(installTargetProxy(dir, { socketPath, target: "approved", tools }), "agent-7");
+    const proxy = startProxy(installTargetProxy(dir, { socketPath, target: "approved", tools, expectedManifest: "0".repeat(64) }), "agent-7");
     stops.push(() => proxy.child.kill());
 
     await expect(proxy.request("tools/list")).resolves.toMatchObject({ result: { tools } });
@@ -98,8 +98,8 @@ describe("tool proxy started by an agent", () => {
     await expect(proxy.request("tools/call", { name: "not-listed", arguments: {} }))
       .resolves.toMatchObject({ error: { code: -32602 } });
     expect(calls).toHaveLength(2);
-    expect(calls[0]).toMatchObject({ kind: "tools/list", request: { target: "approved" } });
-    expect(calls[1]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" } } });
+    expect(calls[0]).toMatchObject({ kind: "tools/list", request: { target: "approved", expectedManifest: "0".repeat(64) } });
+    expect(calls[1]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" }, expectedManifest: "0".repeat(64) } });
   });
 
   it("answers a line that is not JSON with a parse error instead of dying", async () => {
