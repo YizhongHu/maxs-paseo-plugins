@@ -303,6 +303,10 @@ caller-side setup timer. One effective deadline and abort signal covers initiali
 session recovery, and the target call. Request/response bytes and SSE event count are bounded while
 streaming. A mutating target call that times out, loses its relay reply, fails validation after
 dispatch, or exceeds a response cap remains `outcome-unknown`; it is never retried automatically.
+Cancellation has three explicit boundaries: before dispatch it sends zero requests and returns a
+typed disabled/cancelled error with `executionStarted=false`; after dispatch but before a complete,
+validated reply it returns `outcome-unknown`; after a complete, validated reply it returns that real
+result even if cancellation is observed immediately afterward.
 The registered relay RPC wrapper passes the carrier deadline and abort signal into target execution;
 the target's shorter registration deadline is combined with that parent context. The relay receiver
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
@@ -357,6 +361,28 @@ This example is documentation only and is never contacted by the plugin. The reg
 handler accepts only `mcp.tools/list` and `mcp.tools/call`; no plugin or relay RPC can create,
 change, enable, re-pin, or read a registration URL or secret. The MCP SDK remains a
 devDependency used only by the isolated test server; the plugin runtime uses the handwritten client.
+
+## Remote MCP targets
+
+On a caller daemon, the `remoteTargets` setting selects entries by peer name or server ID and
+registration name. It contains names only; links, URLs, headers and secrets remain in the daemon's
+local stores. The plugin proactively discovers each selected entry when it starts and whenever the
+setting changes, before an agent launch normally needs it. Discovery uses only the read-only
+`tools/list` operation and coalesces concurrent work per peer-target pair. It makes up to three
+attempts total (two retries), with 100 ms then 500 ms backoff; 500 ms is the backoff cap. Each
+launch also waits at most 10 seconds for discovery. If that launch bound expires, the discovery
+continues in the background and persists a valid provider-approved manifest when it completes, so a
+later launch can use the warm cache. A reachable peer refreshes the owner-only cached manifest; an
+unreachable peer can reuse its last approved tools and schemas, with calls returning a typed
+unavailable error until the peer returns. A first-time unreachable entry gets no server and a
+visible warning that discovery failed and no server was injected.
+
+Each injected server forwards `tools/list` and `tools/call` through the carrier with the manifest
+version it was built from. Re-pinning, disabling or removing the provider registration invalidates
+older servers, and a manifest mismatch fails closed. Switching the caller or provider off removes
+new injection and refuses running proxy requests; a mutation already dispatched during switch-off is
+reported as outcome-unknown. The receiver trusts pairing and relay password possession; it cannot
+authenticate the originating caller separately.
 
 ## License
 

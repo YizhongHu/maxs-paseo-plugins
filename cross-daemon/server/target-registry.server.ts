@@ -33,6 +33,8 @@ export interface TargetExecutionContext {
   deadlineAt: number;
   signal: AbortSignal;
   markExecutionStarted?: () => void;
+  beforeDispatch?: () => Promise<void> | void;
+  switchDisabled?: () => boolean;
 }
 
 interface DispatchPhase {
@@ -153,7 +155,7 @@ function assertDeadline(context: TargetExecutionContext): void {
   if (context.signal.aborted || context.deadlineAt <= Date.now()) throw abortError();
 }
 
-function classifyFailure(error: unknown, phase: DispatchPhase, mutating: boolean): TargetRegistryError {
+function classifyFailure(error: unknown, phase: DispatchPhase, mutating: boolean, switchDisabled = false): TargetRegistryError {
   if (error instanceof TargetRegistryError && error.code === "outcome-unknown") return error;
   if (mutating && phase.dispatched) {
     if (error instanceof TargetRegistryError && error.code === "oversize") {
@@ -161,6 +163,7 @@ function classifyFailure(error: unknown, phase: DispatchPhase, mutating: boolean
     }
     return safeTargetError("outcome-unknown", true);
   }
+  if (switchDisabled) return safeTargetError("unavailable");
   if (error instanceof TargetRegistryError) return error;
   if (error instanceof Error && error.name === "AbortError") return safeTargetError("timeout");
   return safeTargetError("unavailable");
@@ -376,7 +379,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     }
     const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
     return {
-      context: { deadlineAt, signal: controller.signal, markExecutionStarted: parent?.markExecutionStarted },
+      context: { deadlineAt, signal: controller.signal, markExecutionStarted: parent?.markExecutionStarted, beforeDispatch: parent?.beforeDispatch, switchDisabled: parent?.switchDisabled },
       cleanup: (failed = false) => {
         clearTimeout(timer);
         if (parent) parent.signal.removeEventListener("abort", onParentAbort);
@@ -449,12 +452,15 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
     let response: TargetFetchResponse | undefined;
     try {
       await refreshCurrent(target.name, context);
+      await context.beforeDispatch?.();
+      assertDeadline(context);
       // This synchronous check is deliberately adjacent to fetch: a disable after the request is
       // sent cannot recall it, so a mutating result after that point is outcome-unknown.
       if (!options.registry.isCurrent(target.name, snapshot.generation)) throw safeTargetError("unknown-registration");
       if (mutating) context.markExecutionStarted?.();
       phase.dispatched = true;
       response = await fetchTarget(target.url, { method: "POST", headers, body, signal: requestSignal.signal, redirect: "error" });
+      if (context.switchDisabled?.()) throw safeTargetError(mutating ? "outcome-unknown" : "unavailable", mutating);
       if (response.status === 404 && method !== "initialize") {
         requestController.abort();
         await discardResponse(response);
@@ -478,7 +484,7 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
         if (mutating && phase.dispatched) throw safeTargetError("outcome-unknown", true);
         throw error;
       }
-      throw classifyFailure(error, phase, mutating);
+      throw classifyFailure(error, phase, mutating, context.switchDisabled?.() === true);
     } finally {
       context.signal.removeEventListener("abort", forwardAbort);
       requestController.signal.removeEventListener("abort", forwardAbort);
@@ -616,14 +622,14 @@ export function createTargetExecutor(options: { registry: TargetRegistry; fetch?
 }
 
 export interface RemoteTargetClient {
-  listTools(peer: Peer, target: string, expectedManifest?: string): Promise<unknown>;
-  callTool(peer: Peer, target: string, name: string, args?: unknown, expectedManifest?: string): Promise<unknown>;
+  listTools(peer: Peer, target: string, expectedManifest?: string, signal?: AbortSignal): Promise<unknown>;
+  callTool(peer: Peer, target: string, name: string, args?: unknown, expectedManifest?: string, signal?: AbortSignal): Promise<unknown>;
 }
 
-export function createRemoteTargetClient(carrier: { call(peer: Peer, operation: string, payload: unknown, options: { deadlineAt: number; mutating: boolean }): Promise<unknown> }, deadlineMs = 30_000): RemoteTargetClient {
+export function createRemoteTargetClient(carrier: { call(peer: Peer, operation: string, payload: unknown, options: { deadlineAt: number; mutating: boolean; signal?: AbortSignal }): Promise<unknown> }, deadlineMs = 30_000): RemoteTargetClient {
   return {
-    listTools: (peer, target, expectedManifest) => carrier.call(peer, "mcp.tools/list", { kind: "tools/list", request: { target, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: false }),
-    callTool: (peer, target, name, args = {}, expectedManifest) => carrier.call(peer, "mcp.tools/call", { kind: "tools/call", request: { target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: true }),
+    listTools: (peer, target, expectedManifest, signal) => carrier.call(peer, "mcp.tools/list", { kind: "tools/list", request: { target, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: false, signal }),
+    callTool: (peer, target, name, args = {}, expectedManifest, signal) => carrier.call(peer, "mcp.tools/call", { kind: "tools/call", request: { target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}) } }, { deadlineAt: Date.now() + deadlineMs, mutating: true, signal }),
   };
 }
 
@@ -638,13 +644,28 @@ function validateTargetRelayBinding(request: { operation: string; mutating: bool
   return parsed.data;
 }
 
-export function targetRelayHandler(executor: TargetExecutor): RelayCarrierHandler {
+export function targetRelayHandler(executor: TargetExecutor, beforeDispatch?: () => Promise<void> | void, switchSignal?: AbortSignal): RelayCarrierHandler {
   return async (request, context?: RelayCarrierHandlerContext) => {
     if (request.operation !== "mcp.tools/list" && request.operation !== "mcp.tools/call") throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
     const targetRequest = validateTargetRelayBinding(request);
     if (context) context.resetExecutionStarted();
+    await beforeDispatch?.();
     try {
-      return await executor.execute(targetRequest, context);
+      if (!context || !switchSignal) {
+        const targetContext = context && beforeDispatch ? { ...context, beforeDispatch } : context;
+        return await executor.execute(targetRequest, targetContext);
+      }
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      context.signal.addEventListener("abort", abort, { once: true });
+      switchSignal.addEventListener("abort", abort, { once: true });
+      if (context.signal.aborted || switchSignal.aborted) controller.abort();
+      try {
+        return await executor.execute(targetRequest, { ...context, signal: controller.signal, beforeDispatch, switchDisabled: () => switchSignal.aborted });
+      } finally {
+        context.signal.removeEventListener("abort", abort);
+        switchSignal.removeEventListener("abort", abort);
+      }
     } catch (error) {
       if (error instanceof TargetRegistryError) {
         const code = error.executionStarted && error.code !== "outcome-unknown" ? "outcome-unknown" : error.code;

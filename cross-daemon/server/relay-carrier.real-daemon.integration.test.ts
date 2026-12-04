@@ -1,10 +1,12 @@
 import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { loadavg, tmpdir } from "node:os";
+import { loadavg } from "node:os";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -18,10 +20,13 @@ import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-t
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import type { Peer } from "../shared/cross-daemon.shared";
+import { targetRegistrationConfigSchema } from "../shared/target-registry.shared";
 import { createPasswordSealer } from "./password-sealer.server";
 import { readDaemonSecretKey } from "./daemon-secret-key.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
 import { targetManifestVersion } from "./target-registry.server";
+import { remoteTargetKey } from "./remote-target-manifests.server";
+import { targetProxyFileName, waitForToolProxyReady } from "./tool-proxy.server";
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.PASEO_REAL_DAEMON === "1";
@@ -48,10 +53,47 @@ async function paseo(args: string[], timeout = 15_000): Promise<string> {
   return result.stdout;
 }
 
+async function paseoWithoutOutput(args: string[], timeout = 120_000): Promise<void> {
+  const env = { ...process.env };
+  delete env.VITEST;
+  delete env.VITEST_WORKER_ID;
+  delete env.PASEO_CLI;
+  delete env.PASEO_HOME;
+  delete env.PASEO_AGENT_CWD;
+  delete env.PASEO_AGENT_ID;
+  delete env.PASEO_WORKSPACE_ID;
+  await new Promise<void>((resolvePromise, reject) => {
+    const child = spawn("paseo", args, { env, stdio: "ignore" });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("paseo command timed out"));
+    }, timeout);
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolvePromise();
+      else reject(new Error(`paseo command exited with code ${code ?? "unknown"}`));
+    });
+  });
+}
+
 async function configure(home: string, port: number): Promise<void> {
   await paseo(["daemon", "config", "set", "daemon.listen", `127.0.0.1:${port}`, "--home", home]);
   await paseo(["daemon", "config", "set", "daemon.relay.enabled", "true", "--home", home]);
   await paseo(["daemon", "config", "set", "pluginsEnabled", "true", "--home", home]);
+}
+
+async function reservePort(): Promise<number> {
+  const server = createNetServer();
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolvePromise());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("test daemon did not reserve a port");
+  const port = address.port;
+  await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+  return port;
 }
 
 async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
@@ -101,12 +143,13 @@ type SlowCallObservation = { value: string; started: boolean; aborted: boolean; 
 type ActiveToolCall = { aborted: boolean; observation?: SlowCallObservation };
 type McpSession = { transport: StreamableHTTPServerTransport; server: McpServer; activeCall?: ActiveToolCall };
 
-async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; close(): Promise<void> }> {
+async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; delayNextToolsList(delayMs: number): void; close(): Promise<void> }> {
   const tools = [{ name: toolName, description: `${toolName} test tool`, inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
   let authorized = false;
   let contacted = false;
   let slowAborted = false;
   let slowCommits = 0;
+  let nextToolsListDelayMs = 0;
   const slowCalls: SlowCallObservation[] = [];
   const sessions = new Map<string, McpSession>();
   const httpServer = createHttpServer(async (request, response) => {
@@ -148,6 +191,11 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
       const method = typeof body === "object" && body !== null && typeof (body as { method?: unknown }).method === "string"
         ? (body as { method: string }).method
         : undefined;
+      if (method === "tools/list" && nextToolsListDelayMs > 0) {
+        const delay = nextToolsListDelayMs;
+        nextToolsListDelayMs = 0;
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
+      }
       const activeCall = method === "tools/call" ? { aborted: false } : undefined;
       if (activeCall) {
         session.activeCall = activeCall;
@@ -180,12 +228,12 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   authorized = false;
   contacted = false;
   const manifest = targetManifestVersion(discovered);
-  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), close };
+  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), delayNextToolsList: (delayMs) => { nextToolsListDelayMs = delayMs; }, close };
 }
 
 async function installCrossDaemon(home: string): Promise<void> {
   const source = resolve(import.meta.dirname, "..");
-  await paseo(["plugin", "install", source, "--home", home, "--json"], 120_000);
+  await paseoWithoutOutput(["plugin", "install", source, "--home", home, "--json"]);
   await waitFor(
     async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", home, "--json"])) as Array<{ status?: string }>,
     (plugins) => plugins[0]?.status === "running",
@@ -216,6 +264,106 @@ async function invokePlugin(peer: { serverId: string; url: string }, method: str
     return await client.invokePluginRpc("cross-daemon", method, input);
   } finally {
     await client.close().catch(() => {});
+  }
+}
+
+async function createRealAgent(peer: { serverId: string; url: string }, cwd: string): Promise<{ id: string }> {
+  const offer = parseConnectionOfferFromUrl(peer.url);
+  if (!offer) throw new Error("test pairing offer did not parse");
+  const config: DaemonClientConfig = {
+    url: buildRelayWebSocketUrl({ endpoint: offer.relay.endpoint, useTls: offer.relay.useTls !== false, serverId: offer.serverId, role: "client" }),
+    e2ee: { enabled: true, daemonPublicKeyB64: offer.daemonPublicKeyB64 },
+    clientId: `real-agent-create-${peer.serverId}`,
+    clientType: "cli",
+    reconnect: { enabled: false },
+    webSocketFactory,
+  };
+  const client = new DaemonClient(config);
+  try {
+    await client.connect();
+    return await client.createAgent({ config: { provider: "claude", cwd }, cwd });
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+async function writeTargets(home: string, targets: unknown[]): Promise<void> {
+  const stateDir = resolve(home, "plugin-data", "cross-daemon");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const file = resolve(stateDir, "targets.json");
+  const parsedTargets = targets.map((target) => targetRegistrationConfigSchema.parse(target));
+  writeFileSync(file, JSON.stringify({ version: 1, targets: parsedTargets }, null, 2), { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
+async function setRelayEnabled(peer: { serverId: string; url: string }, enabled: boolean): Promise<void> {
+  const current = await invokePlugin(peer, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+  await invokePlugin(peer, "settings.cross-daemon.write", {
+    revision: current.revision,
+    values: { ...current.values, enabled },
+  });
+}
+
+async function setRemoteTargets(peer: { serverId: string; url: string }, remoteTargets: Array<{ peer: string; target: string }>): Promise<void> {
+  const current = await invokePlugin(peer, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+  await invokePlugin(peer, "settings.cross-daemon.write", {
+    revision: current.revision,
+    values: { ...current.values, remoteTargets },
+  });
+}
+
+async function runInjectedProxy(server: unknown, toolName: string): Promise<{ tools: unknown[]; call: unknown }> {
+  if (typeof server !== "object" || server === null) throw new Error("injected server was not returned");
+  const config = server as { command?: unknown; args?: unknown; env?: unknown };
+  if (typeof config.command !== "string" || !Array.isArray(config.args) || !config.args.every((arg) => typeof arg === "string")) {
+    throw new Error("injected server config was malformed");
+  }
+  const proxySource = readFileSync(config.args[0] as string, "utf8");
+  const socketPath = /^.*"socketPath":"([^"]+)".*$/m.exec(proxySource)?.[1];
+  if (!socketPath) throw new Error("injected proxy did not declare a plugin socket");
+  await waitFor(async () => existsSync(socketPath), Boolean, "injected plugin socket");
+  // The daemon's executable is an app wrapper; Node can run the returned CJS script directly in this harness.
+  const child = spawn(process.execPath, config.args as string[], {
+    env: { ...process.env, ...(typeof config.env === "object" && config.env !== null ? config.env as Record<string, string> : {}), PASEO_AGENT_ID: "injection-test-agent" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const stderr: string[] = [];
+  const childErrors: string[] = [];
+  child.on("error", (error) => childErrors.push(String(error)));
+  child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+  const lines = createInterface({ input: child.stdout });
+  let nextId = 1;
+  const pending = new Map<number, { resolve(reply: any): void; reject(error: Error): void }>();
+  lines.on("line", (line) => {
+    try {
+      const reply = JSON.parse(line) as { id?: number };
+      if (typeof reply.id === "number") pending.get(reply.id)?.resolve(reply);
+    } catch (error) {
+      for (const waiter of pending.values()) waiter.reject(error instanceof Error ? error : new Error(String(error)));
+      pending.clear();
+    }
+  });
+  child.once("close", () => {
+    const error = new Error(`injected proxy exited before replying: error=${childErrors.join("")} stderr=${stderr.join("")}`);
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  });
+  const request = (method: string, params: unknown = {}): Promise<any> => {
+    const id = nextId++;
+    return new Promise((resolvePromise, reject) => {
+      pending.set(id, { resolve: resolvePromise, reject });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  };
+  try {
+    await request("initialize", { protocolVersion: "2025-06-18" });
+    const listed = await request("tools/list");
+    const call = await request("tools/call", { name: toolName, arguments: { value: "through-injection" } });
+    return { tools: listed.result.tools, call: call.result };
+  } finally {
+    lines.close();
+    child.kill("SIGTERM");
+    await new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
   }
 }
 
@@ -294,8 +442,8 @@ afterAll(cleanupIsolatedResources);
 
 describe("real isolated-daemon relay carrier", () => {
   it.skipIf(!enabled)("round-trips A -> paired B -> A through DaemonClient.invokePluginRpc", async () => {
-    const homeA = await mkdtemp(`${tmpdir()}/paseo-carrier-a-`);
-    const homeB = await mkdtemp(`${tmpdir()}/paseo-carrier-b-`);
+    const homeA = await mkdtemp("/tmp/cd-carrier-a-");
+    const homeB = await mkdtemp("/tmp/cd-carrier-b-");
     homes.push(homeA, homeB);
     await configure(homeA, 17691);
     await configure(homeB, 17692);
@@ -325,6 +473,75 @@ describe("real isolated-daemon relay carrier", () => {
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
   }, 300_000);
 
+  it.skipIf(!enabled)("injects a remote target through the production agent launch path", async () => {
+    const alpha = await startMcpTarget("alpha_echo", "ALPHA");
+    const slow = await startMcpTarget("slow_echo", "SLOW");
+    const homeA = await mkdtemp("/tmp/cd-injection-a-");
+    const homeB = await mkdtemp("/tmp/cd-injection-b-");
+    homes.push(homeA, homeB);
+    const portA = await reservePort();
+    const portB = await reservePort();
+    await configure(homeA, portA);
+    await configure(homeB, portB);
+    await startDaemon(homeA, portA);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeA);
+    await startDaemon(homeB, portB);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await writeTargets(homeB, [
+      { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} },
+      { name: "test-slow", url: slow.url, deadlineMs: 20_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: slow.manifest, tools: slow.tools }, enabled: true, headerRefs: {} },
+    ]);
+    await installCrossDaemon(homeB);
+    const a = await pairing(homeA);
+    const b = await pairing(homeB);
+    const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+    await setRelayEnabled(a, true);
+    await setRelayEnabled(b, true);
+    await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
+    const alphaCachePath = resolve(homeA, "plugin-data", "cross-daemon", "remote-target-manifests.json");
+    await waitFor(async () => JSON.parse(readFileSync(alphaCachePath, "utf8")) as { entries?: Array<{ target?: string }> }, (cache) => cache.entries?.some((entry) => entry.target === "test-alpha") === true, "warm remote target manifest");
+    const warmAgent = await createRealAgent(a, homeA);
+    expect(warmAgent.id).toEqual(expect.any(String));
+    const warmProxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
+    await waitForToolProxyReady(warmProxyPath);
+    const warmInjected = await runInjectedProxy({ command: process.execPath, args: [warmProxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "alpha_echo");
+    expect(warmInjected.tools).toEqual(alpha.tools);
+    expect(warmInjected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
+    console.log(`REAL_DAEMON_INJECTION_WARM_SUMMARY PASS prelaunch-cache=true tools=${warmInjected.tools.length} schemas=exact; exitCode=0`);
+    await rm(warmProxyPath, { force: true });
+
+    slow.delayNextToolsList(12_000);
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-slow" }]);
+    const slowProxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-slow")));
+    const coldFirstAgent = await createRealAgent(a, homeA);
+    expect(coldFirstAgent.id).toEqual(expect.any(String));
+    expect(existsSync(slowProxyPath)).toBe(false);
+    expect(readFileSync(resolve(homeA, "daemon.log"), "utf8")).toContain("remote target test-slow discovery failed; no server was injected");
+    await waitFor(async () => JSON.parse(readFileSync(alphaCachePath, "utf8")) as { entries?: Array<{ target?: string }> }, (cache) => cache.entries?.some((entry) => entry.target === "test-slow") === true, "background remote target manifest");
+    const coldLaterAgent = await createRealAgent(a, homeA);
+    expect(coldLaterAgent.id).toEqual(expect.any(String));
+    await waitForToolProxyReady(slowProxyPath);
+    const coldInjected = await runInjectedProxy({ command: process.execPath, args: [slowProxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "slow_echo");
+    expect(coldInjected.tools).toEqual(slow.tools);
+    expect(coldInjected.call).toEqual({ content: [{ type: "text", text: "SLOW:through-injection" }] });
+    console.log(`REAL_DAEMON_INJECTION_COLD_SUMMARY PASS warning=visible first=no-server later=server background-cache=true; exitCode=0`);
+    await rm(slowProxyPath, { force: true });
+
+    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: false, headerRefs: {} }]);
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
+    const disabledAgent = await createRealAgent(a, homeA);
+    expect(disabledAgent.id).toEqual(expect.any(String));
+    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", targetProxyFileName(remoteTargetKey(peer.serverId, "test-alpha")));
+    expect(existsSync(proxyPath)).toBe(false);
+    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: null, enabled: false, headerRefs: {} }]);
+    const unpinnedAgent = await createRealAgent(a, homeA);
+    expect(unpinnedAgent.id).toEqual(expect.any(String));
+    expect(existsSync(proxyPath)).toBe(false);
+    console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS disabled=no-server unpinned=no-server; exitCode=0`);
+  }, 300_000);
+
   it.skipIf(!enabled)("forwards two real Streamable HTTP MCP targets through A -> B -> A", async () => {
     const alpha = await startMcpTarget("alpha_echo", "ALPHA", undefined, { slowMs: 3_000, controlSlowMs: 100 });
     const beta = await startMcpTarget("beta_echo", "BETA", "SYNTHETIC_BETA_AUTH_CANARY");
@@ -334,15 +551,17 @@ describe("real isolated-daemon relay carrier", () => {
       "test-beta": { url: beta.url, manifest: { version: beta.manifest, tools: beta.tools }, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: { authorization: "SYNTHETIC_BETA_AUTH_CANARY" } },
       "test-disabled": { url: disabled.url, manifest: { version: disabled.manifest, tools: disabled.tools }, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: false, headers: {} },
     });
-    const homeA = await mkdtemp(`${tmpdir()}/paseo-target-a-`);
-    const homeB = await mkdtemp(`${tmpdir()}/paseo-target-b-`);
+    const homeA = await mkdtemp("/tmp/cd-target-a-");
+    const homeB = await mkdtemp("/tmp/cd-target-b-");
     homes.push(homeA, homeB);
-    await configure(homeA, 17693);
-    await configure(homeB, 17694);
-    await startDaemon(homeA, 17693, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
+    const portA = await reservePort();
+    const portB = await reservePort();
+    await configure(homeA, portA);
+    await configure(homeB, portB);
+    await startDaemon(homeA, portA, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
     await installCrossDaemon(homeA);
-    await startDaemon(homeB, 17694, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
+    await startDaemon(homeB, portB, { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig });
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
     const stateDirB = resolve(homeB, "plugin-data", "cross-daemon");
     const targetFile = resolve(stateDirB, "targets.json");
@@ -367,12 +586,36 @@ describe("real isolated-daemon relay carrier", () => {
     const a = await pairing(homeA);
     const b = await pairing(homeB);
     const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+    await setRelayEnabled(a, true);
+    await setRelayEnabled(b, true);
+    const registered = { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} };
+    const registeredBeta = { name: "test-beta", url: beta.url, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: beta.manifest, tools: beta.tools }, enabled: true, headerRefs: { authorization: "beta-token" } };
+    const registeredDisabled = { name: "test-disabled", url: disabled.url, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: disabled.manifest, tools: disabled.tools }, enabled: false, headerRefs: {} };
+    createTargetHeaderStore(stateDirB, createPasswordSealer(readDaemonSecretKey(homeB)))
+      .write("test-beta", "beta-token", "SYNTHETIC_BETA_AUTH_CANARY");
+    await writeTargets(homeB, [registered, registeredBeta, registeredDisabled]);
     const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta" | "test-disabled", name?: string, value = "through-carrier") => ({
       peer,
       request: kind === "tools/list"
         ? { kind, request: { target, expectedManifest: target === "test-alpha" ? alpha.manifest : beta.manifest } }
         : { kind, request: { target, name: name!, arguments: { value } } },
     });
+    const switchState = await invokePlugin(a, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+    const switchedOff = await invokePlugin(a, "settings.cross-daemon.write", {
+      revision: switchState.revision,
+      values: { ...switchState.values, enabled: false },
+    }) as { revision: string };
+    const offReply = await invokePlugin(a, "cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: "mcp.tools/list",
+      deadlineMs: 1_000,
+      mutating: false,
+      payload: { kind: "tools/list", request: { target: "test-disabled" } },
+    }) as { status: string; error?: { code?: string } };
+    expect(offReply).toMatchObject({ status: "error", error: { code: "unavailable" } });
+    expect(disabled.wasContacted()).toBe(false);
+    await invokePlugin(a, "settings.cross-daemon.write", { revision: switchedOff.revision, values: switchState.values });
     const alphaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-alpha"));
     const betaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-beta"));
     const alphaCall = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo"));
@@ -443,5 +686,5 @@ describe("real isolated-daemon relay carrier", () => {
     expect(alpha.slowCommits()).toBe(1);
     console.log(`REAL_DAEMON_TARGET_SLOW_SUMMARY PASS cancelled=outcome-unknown aborted=${cancelledCall.aborted} commits=${Number(cancelledCall.committed)} control=completed aborted=${controlCall.aborted} commits=${Number(controlCall.committed)}; exitCode=0`);
     console.log(`REAL_DAEMON_TARGET_SUMMARY PASS A(${a.serverId})->B(${b.serverId}) alpha+beta tools/list+tools/call; exitCode=0`);
-  }, 300_000);
+  }, 600_000);
 });

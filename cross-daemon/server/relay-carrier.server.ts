@@ -137,6 +137,7 @@ export interface RelayCarrierCallOptions {
   requestId?: string;
   deadlineAt: number;
   mutating: boolean;
+  signal?: AbortSignal;
 }
 
 export interface RelayCarrierHandler {
@@ -338,19 +339,34 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         safeMessage(callOptions.mutating && dispatched ? "outcome-unknown" : "timeout"),
         requestId,
         callOptions.mutating && dispatched ? "timeout" : undefined,
+        dispatched,
       );
+      const cancelledError = () => new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId, undefined, dispatched);
+      const ensureNotAborted = (executionStarted: boolean) => {
+        if (callOptions.signal?.aborted) throw new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId, undefined, executionStarted);
+      };
       const awaitWithinDeadline = async <T>(promise: Promise<T>, budget: number): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(expiredError()), budget);
         });
+        const cancelled = callOptions.signal
+          ? new Promise<never>((_, reject) => {
+              onAbort = () => reject(cancelledError());
+              if (callOptions.signal!.aborted) onAbort();
+              else callOptions.signal!.addEventListener("abort", onAbort, { once: true });
+            })
+          : undefined;
         try {
-          return await Promise.race([promise, timeout]);
+          return await Promise.race(cancelled ? [promise, timeout, cancelled] : [promise, timeout]);
         } finally {
           if (timer) clearTimeout(timer);
+          if (onAbort) callOptions.signal?.removeEventListener("abort", onAbort);
         }
       };
       try {
+        ensureNotAborted(false);
         const setupBudget = remaining();
         if (setupBudget <= 0) throw expiredError();
         client = clientFactory.create({
@@ -365,12 +381,14 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           webSocketFactory: nodeWebSocketFactory,
         });
         await awaitWithinDeadline(client.connect(), setupBudget);
+        ensureNotAborted(false);
         const beforeDispatch = remaining();
         if (beforeDispatch <= 0) throw expiredError();
         const peerVersion = client.getLastServerInfoMessage()?.version ?? null;
         if (peerVersion !== RELAY_CARRIER_DAEMON_VERSION) {
           throw new RelayCarrierError("version-mismatch", safeMessage("version-mismatch"), requestId);
         }
+        ensureNotAborted(false);
         const dispatchBudget = remaining();
         if (dispatchBudget <= 0) throw expiredError();
         const request: RelayCarrierRequest = {
@@ -382,43 +400,40 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           payload,
         };
         assertRequestSize(request);
+        ensureNotAborted(false);
         if (remaining() <= 0) throw expiredError();
         dispatched = true;
         const replyPromise = client.invokePluginRpc(peerPluginId, "cross-daemon.relay", request);
-        let timer: ReturnType<typeof setTimeout> | undefined;
         const responseBudget = remaining();
         if (responseBudget <= 0) throw expiredError();
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(expiredError()), responseBudget);
-        });
-        try {
-          const raw = await Promise.race([replyPromise, timeout]);
-          if (remaining() <= 0) throw expiredError();
-          const reply = relayCarrierReplySchema.safeParse(raw);
-          if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
-          assertReplySize(reply.data);
-          if (reply.data.status === "error") {
-            const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
-            throw new RelayCarrierError(
-              reply.data.error.code,
-              oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
-              requestId,
-              oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
-              reply.data.error.executionStarted,
-            );
-          }
-          if (remaining() <= 0) throw expiredError();
-          return reply.data.payload;
-        } finally {
-          if (timer) clearTimeout(timer);
+        const raw = await awaitWithinDeadline(replyPromise, responseBudget);
+        ensureNotAborted(true);
+        if (remaining() <= 0) throw expiredError();
+        const reply = relayCarrierReplySchema.safeParse(raw);
+        if (!reply.success || reply.data.requestId !== requestId) throw new RelayCarrierError("malformed", safeMessage("malformed"), requestId);
+        assertReplySize(reply.data);
+        // Once a complete, valid reply is in hand, preserve that real result even if
+        // cancellation is observed immediately afterwards. Before this point, a
+        // dispatched mutation remains outcome-unknown.
+        if (reply.data.status === "error") {
+          const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
+          throw new RelayCarrierError(
+            reply.data.error.code,
+            oversizeOutcome ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage(reply.data.error.code),
+            requestId,
+            oversizeOutcome ? "oversize" : reply.data.error.executionStarted ? reply.data.error.code : undefined,
+            reply.data.error.executionStarted,
+          );
         }
+        if (remaining() <= 0) throw expiredError();
+        return reply.data.payload;
       } catch (error) {
         const failure = error instanceof RelayCarrierError ? error : new RelayCarrierError("unavailable", safeMessage("unavailable"), requestId);
         const provenPreDispatch = failure.executionStarted === false;
         const causeCode = failure.causeCode ?? failure.code;
         const finalFailure = callOptions.mutating && dispatched && !provenPreDispatch
           ? new RelayCarrierError("outcome-unknown", causeCode === "oversize" ? RELAY_CARRIER_OVERSIZE_HINT : safeMessage("outcome-unknown"), requestId, causeCode, true)
-          : new RelayCarrierError(failure.code, safeMessage(failure.code), requestId, failure.causeCode);
+          : new RelayCarrierError(failure.code, safeMessage(failure.code), requestId, failure.causeCode, failure.executionStarted ?? dispatched);
         log(`${finalFailure.code} request ${requestId}`);
         throw finalFailure;
       } finally {

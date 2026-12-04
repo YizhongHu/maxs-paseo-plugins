@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { withCrossDaemonTools } from "./agent-injection.server";
+import { withCrossDaemonTools, type ProviderMetadata } from "./agent-injection.server";
 
 const launch = { command: "/usr/local/bin/node", proxyPath: "/home/p/.paseo/plugin-data/cross-daemon/tool-proxy.cjs" };
+const accountProviders: ProviderMetadata = {
+  "claude-account": { extends: "claude" },
+  "codex-account": { extends: "codex" },
+  antigravity: { extends: "acp" },
+};
 
 describe("withCrossDaemonTools", () => {
   it("gives a Claude agent the cross-daemon tool server", () => {
@@ -31,10 +36,56 @@ describe("withCrossDaemonTools", () => {
   });
 
   it("leaves other providers unchanged, since Paseo refuses to create them with these tools", () => {
-    for (const provider of ["copilot", "pi", "cursor"]) {
+    for (const provider of ["copilot", "pi", "cursor", "unknown-provider"]) {
       const original = { provider, cwd: "/repo" };
       expect(withCrossDaemonTools(original, launch, ["list_daemons"])).toBe(original);
     }
+  });
+
+  it("follows daemon-resolved account and ACP provider metadata", () => {
+    for (const provider of ["claude-account", "codex-account", "antigravity"]) {
+      const config = withCrossDaemonTools({ provider, cwd: "/repo" }, launch, ["list_daemons"], [], accountProviders);
+      expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
+    }
+  });
+
+  it("rejects a lookalike provider that is absent from daemon metadata", () => {
+    const original = { provider: "codex-imaginary", cwd: "/repo" };
+    expect(withCrossDaemonTools(original, launch, ["list_daemons"], [], accountProviders)).toBe(original);
+  });
+
+  it("adds one server per enabled registration with exact discovered tools and approvals", () => {
+    const tools = [
+      { name: "lookup", description: "Read an item", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+      { name: "update", inputSchema: { type: "object", required: ["value"] } },
+    ];
+    const config = withCrossDaemonTools(
+      { provider: "claude", cwd: "/repo", mcpServers: { github: { type: "stdio", command: "gh-mcp" } } },
+      launch,
+      ["list_daemons"],
+      [{ name: "example-target", command: launch.command, proxyPath: "/tmp/target-proxy.cjs", tools }],
+    );
+    expect(config.mcpServers?.github).toEqual({ type: "stdio", command: "gh-mcp" });
+    expect(config.mcpServers?.["relay-example-target"]).toEqual({
+      type: "stdio",
+      command: launch.command,
+      args: ["/tmp/target-proxy.cjs"],
+      env: { ELECTRON_RUN_AS_NODE: "1" },
+    });
+    expect(config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: "relay-example-target", tool: "lookup" });
+    expect(config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: "relay-example-target", tool: "update" });
+  });
+
+  it("does not overwrite an agent server with the same registration name", () => {
+    const existing = { type: "stdio" as const, command: "existing" };
+    const config = withCrossDaemonTools(
+      { provider: "opencode", cwd: "/repo", mcpServers: { "relay-example-target": existing } },
+      launch,
+      ["list_daemons"],
+      [{ name: "example-target", command: launch.command, proxyPath: "/tmp/target-proxy.cjs", tools: [{ name: "lookup", inputSchema: {} }] }],
+    );
+    expect(config.mcpServers?.["relay-example-target"]).toBe(existing);
+    expect(config.toolPolicy).toBeUndefined();
   });
 
   it("keeps the agent's other tool servers and approvals, without granting a tool twice", () => {

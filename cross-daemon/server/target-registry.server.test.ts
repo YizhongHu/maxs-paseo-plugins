@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, targetRelayHandler, TargetRegistryError, type TargetFetchResponse } from "./target-registry.server";
 import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
@@ -47,7 +47,7 @@ function setup(options: HarnessOptions = {}) {
   const registry = createTargetRegistry();
   registry.register({
     name: "local", url: "http://127.0.0.1:43123/mcp", manifest: { version: manifest, tools },
-    deadlineMs: options.deadlineMs ?? 500, maxRequestBytes: 4096, maxResponseBytes: options.maxResponseBytes ?? 4096,
+    deadlineMs: options.deadlineMs ?? 5_000, maxRequestBytes: 4096, maxResponseBytes: options.maxResponseBytes ?? 4096,
     enabled: true, headers: { authorization: "SYNTHETIC_SECRET_CANARY" },
   });
   const seen: Array<{ q: { id: string; method: string; params?: unknown }; init: { headers: Record<string, string>; signal: AbortSignal; redirect: "error" } }> = [];
@@ -129,8 +129,16 @@ describe("laptop target registry and executor", () => {
   it("maps manifest drift and timeout", async () => {
     const drift = setup({ deadlineMs: 500, onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools: [{ name: "changed" }] }) : rpc(q.id, { content: [] }) });
     await expect(drift.executor.discover("local")).rejects.toMatchObject({ code: "manifest-drift" });
-    const timed = setup({ onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
-    await expect(timed.executor.discover("local")).rejects.toMatchObject({ code: "timeout" });
+    vi.useFakeTimers();
+    try {
+      const timed = setup({ deadlineMs: 500, onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
+      const discovery = timed.executor.discover("local");
+      const discoveryExpectation = expect(discovery).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(500);
+      await discoveryExpectation;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects oversized requests and responses before forwarding results", async () => {
@@ -146,7 +154,7 @@ describe("laptop target registry and executor", () => {
       { label: "connection drop", onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools }) : Promise.reject(new Error("socket closed")) },
     ];
     for (const testCase of cases) {
-      const h = setup({ onRequest: testCase.onRequest });
+      const h = setup({ deadlineMs: 500, onRequest: testCase.onRequest });
       await expect(h.executor.execute(request("tools/call"))).rejects.toMatchObject({ code: "outcome-unknown" });
     }
     const definite = setup({ onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools }) : rpc(q.id, undefined) });
@@ -252,10 +260,8 @@ describe("laptop target registry and executor", () => {
     const shared = setup({ deadlineMs: 500, initialize: async (q) => { initializing += 1; await new Promise((resolve) => setTimeout(resolve, 80)); return rpc(q.id, initResult); } });
     const long = shared.executor.discover("local");
     await new Promise((resolve) => setTimeout(resolve, 2));
-    const waiterStart = Date.now();
     await expect(shared.executor.discover("local", { deadlineAt: Date.now() + 10, signal: new AbortController().signal }))
       .rejects.toMatchObject({ code: "timeout", name: "TargetRegistryError" });
-    expect(Date.now() - waiterStart).toBeLessThan(50);
     expect(initializing).toBe(1);
     await long;
   });

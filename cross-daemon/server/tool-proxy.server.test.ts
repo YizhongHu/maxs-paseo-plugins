@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeTempDir } from "./temp-dir.test-support";
-import { installToolProxy } from "./tool-proxy.server";
+import { installTargetProxy, installToolProxy, targetProxyFileName } from "./tool-proxy.server";
+import { remoteTargetKey } from "./remote-target-manifests.server";
 import { serveTools } from "./tool-socket.server";
 import type { Tools } from "./tools.server";
 
@@ -73,6 +75,44 @@ describe("tool proxy started by an agent", () => {
     expect(call.result.content[0].text).toContain("cross-daemon plugin is not running");
   });
 
+  it("lists an approved registration's exact tools and forwards only those calls", async () => {
+    const dir = makeTempDir("cd-");
+    const socketPath = join(dir, "tools.sock");
+    const tools = [
+      { name: "lookup", description: "Read", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+    ];
+    const calls: unknown[] = [];
+    stops.push(serveTools(socketPath, echoTools, {
+      execute: async (request) => {
+        calls.push(request);
+        return request.kind === "tools/list"
+          ? { manifest: "0".repeat(64), result: { tools } }
+          : { manifest: "0".repeat(64), result: { content: [{ type: "text", text: "approved" }] } };
+      },
+      discover: async () => ({ manifest: "0".repeat(64), tools }),
+    }));
+    const proxy = startProxy(installTargetProxy(dir, { socketPath, target: "approved", tools, expectedManifest: "0".repeat(64) }), "agent-7");
+    stops.push(() => proxy.child.kill());
+
+    await expect(proxy.request("tools/list")).resolves.toMatchObject({ result: { tools } });
+    await expect(proxy.request("tools/call", { name: "lookup", arguments: { id: "x" } }))
+      .resolves.toMatchObject({ result: { content: [{ text: "approved" }] } });
+    await expect(proxy.request("tools/call", { name: "not-listed", arguments: {} }))
+      .resolves.toMatchObject({ error: { code: -32602 } });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ kind: "tools/list", request: { target: "approved", expectedManifest: "0".repeat(64) } });
+    expect(calls[1]).toMatchObject({ kind: "tools/call", request: { target: "approved", name: "lookup", arguments: { id: "x" }, expectedManifest: "0".repeat(64) } });
+  });
+
+  it("uses a bounded filename for the longest valid structured target key", () => {
+    const dir = makeTempDir("cd-long-target-");
+    const key = remoteTargetKey("p".repeat(110), "t".repeat(70));
+    const proxyPath = installTargetProxy(dir, { socketPath: join(dir, "tools.sock"), target: key, tools: [] });
+    expect(proxyPath.endsWith(targetProxyFileName(key))).toBe(true);
+    expect(proxyPath.split("/").pop()).toHaveLength("target-proxy-".length + 32 + ".cjs".length);
+    expect(existsSync(proxyPath)).toBe(true);
+  });
+
   it("answers a line that is not JSON with a parse error instead of dying", async () => {
     const dir = makeTempDir("cd-");
     const proxy = startProxy(installToolProxy(dir, { socketPath: join(dir, "missing.sock"), tools: [] }), "agent-7");
@@ -81,5 +121,22 @@ describe("tool proxy started by an agent", () => {
     expect(await proxy.sendRaw("null")).toMatchObject({ id: null, error: { code: -32600 } });
     const ping = await proxy.request("ping");
     expect(ping.result).toEqual({});
+  });
+
+  it("rejects an oversized stdio line and remains usable", async () => {
+    const dir = makeTempDir("cd-");
+    const proxy = startProxy(installToolProxy(dir, { socketPath: join(dir, "missing.sock"), tools: [] }), "agent-7");
+    stops.push(() => proxy.child.kill());
+    const oversized = await proxy.sendRaw(JSON.stringify({ id: 99, method: "ping", params: { value: "x".repeat(256 * 1024) } }));
+    expect(oversized).toMatchObject({ id: null, error: { code: -32600, message: "Request line exceeds size limit" } });
+    await expect(proxy.request("ping")).resolves.toMatchObject({ result: {} });
+  });
+
+  it("caps oversized stdio replies before writing them", async () => {
+    const dir = makeTempDir("cd-");
+    const tools = [{ name: "large", description: "x".repeat(4 * 1024 * 1024 + 100_000), inputSchema: {} }];
+    const proxy = startProxy(installToolProxy(dir, { socketPath: join(dir, "missing.sock"), tools }), "agent-7");
+    stops.push(() => proxy.child.kill());
+    await expect(proxy.request("tools/list")).resolves.toMatchObject({ error: { code: -32000, message: "Reply exceeds size limit" } });
   });
 });
