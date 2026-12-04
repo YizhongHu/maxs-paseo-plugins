@@ -818,7 +818,7 @@ describe("registered target configuration through the production RPC entrypoint"
     });
     const setTarget = (next: TargetRegistrationConfig) => writePrivateJson(join(plugin.stateDir, TARGET_CONFIG_FILE), { version: TARGET_CONFIG_VERSION, targets: [next] });
     const setTargets = (targets: TargetRegistrationConfig[]) => writePrivateJson(join(plugin.stateDir, TARGET_CONFIG_FILE), { version: TARGET_CONFIG_VERSION, targets });
-    return { plugin, seenHeaders, seenRequests, setTarget, setTargets, executor };
+    return { plugin, seenHeaders, seenRequests, setTarget, setTargets, executor, registry };
   }
 
   it("keeps the injection qualification hook absent unless explicitly enabled", async () => {
@@ -840,6 +840,17 @@ describe("registered target configuration through the production RPC entrypoint"
     await expect(plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
       .resolves.toMatchObject({ status: "error", error: { code: "unknown-registration" } });
     expect(seenHeaders).toHaveLength(0);
+  });
+
+  it("refuses target relay requests while the cross-daemon switch is off before registry lookup", async () => {
+    vi.resetModules();
+    const configured = configuredPlugin(configTarget({ enabled: true }));
+    const get = vi.spyOn(configured.registry, "get");
+    await configured.plugin.switchTo(off);
+    await expect(configured.plugin.call("cross-daemon.relay", relayRequest("mcp.tools/list", { kind: "tools/list", request: { target: "example-target" } })))
+      .resolves.toMatchObject({ status: "error", error: { code: "unavailable", executionStarted: false } });
+    expect(get).not.toHaveBeenCalled();
+    expect(configured.seenRequests).toHaveLength(0);
   });
 
   it("injects enabled registrations through the production agent.create entrypoint", async () => {

@@ -268,6 +268,14 @@ async function writeTargets(home: string, targets: unknown[]): Promise<void> {
   chmodSync(file, 0o600);
 }
 
+async function setRelayEnabled(peer: { serverId: string; url: string }, enabled: boolean): Promise<void> {
+  const current = await invokePlugin(peer, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+  await invokePlugin(peer, "settings.cross-daemon.write", {
+    revision: current.revision,
+    values: { ...current.values, enabled },
+  });
+}
+
 async function runInjectedProxy(server: unknown, toolName: string): Promise<{ tools: unknown[]; call: unknown }> {
   if (typeof server !== "object" || server === null) throw new Error("injected server was not returned");
   const config = server as { command?: unknown; args?: unknown; env?: unknown };
@@ -473,6 +481,8 @@ describe("real isolated-daemon relay carrier", () => {
     const a = await pairing(homeA);
     const b = await pairing(homeB);
     const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+    await setRelayEnabled(a, true);
+    await setRelayEnabled(b, true);
     const registered = { name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} };
     await writeTargets(homeA, [registered]);
     // Allow the daemon to observe the replacement local file before the production hook runs.
@@ -496,6 +506,22 @@ describe("real isolated-daemon relay carrier", () => {
         ? { kind, request: { target, expectedManifest: target === "test-alpha" ? alpha.manifest : beta.manifest } }
         : { kind, request: { target, name: name!, arguments: { value } } },
     });
+    const switchState = await invokePlugin(a, "settings.cross-daemon.read", {}) as { revision: string; values: Record<string, unknown> };
+    const switchedOff = await invokePlugin(a, "settings.cross-daemon.write", {
+      revision: switchState.revision,
+      values: { ...switchState.values, enabled: false },
+    }) as { revision: string };
+    const offReply = await invokePlugin(a, "cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: "mcp.tools/list",
+      deadlineMs: 1_000,
+      mutating: false,
+      payload: { kind: "tools/list", request: { target: "test-disabled" } },
+    }) as { status: string; error?: { code?: string } };
+    expect(offReply).toMatchObject({ status: "error", error: { code: "unavailable" } });
+    expect(disabled.wasContacted()).toBe(false);
+    await invokePlugin(a, "settings.cross-daemon.write", { revision: switchedOff.revision, values: switchState.values });
     const alphaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-alpha"));
     const betaList = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/list", "test-beta"));
     const alphaCall = await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo"));

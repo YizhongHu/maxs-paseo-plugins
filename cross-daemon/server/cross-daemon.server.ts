@@ -148,6 +148,15 @@ export function registerCrossDaemon(
   // remains unavailable until a future feature supplies a target handler; keeping
   // the endpoint registered gives callers a typed, fail-closed response.
   server.handle(relayCarrierRpc, async (input) => {
+    const operation = typeof input === "object" && input !== null && typeof Reflect.get(input, "operation") === "string"
+      ? Reflect.get(input, "operation") as string
+      : undefined;
+    const requestId = typeof input === "object" && input !== null && typeof Reflect.get(input, "requestId") === "string"
+      ? Reflect.get(input, "requestId") as string
+      : "00000000-0000-4000-8000-000000000000";
+    if ((operation === "mcp.tools/list" || operation === "mcp.tools/call") && switchedOnSettings(await settings.read()) === null) {
+      return relayCarrierErrorReply(requestId, "unavailable", "relay operation is unavailable");
+    }
     await refreshConfiguredTargets();
     const daemon = await ownDaemon();
     try {
@@ -155,9 +164,6 @@ export function registerCrossDaemon(
     } catch (error) {
       const code = error instanceof RelayCarrierError ? error.code : "version-mismatch";
       console.error(`cross-daemon: relay carrier ${code}`);
-      const requestId = typeof input === "object" && input !== null && typeof Reflect.get(input, "requestId") === "string"
-        ? Reflect.get(input, "requestId") as string
-        : "00000000-0000-4000-8000-000000000000";
       return relayCarrierErrorReply(requestId, code, "relay carrier version preflight failed");
     }
     const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor) : undefined;
