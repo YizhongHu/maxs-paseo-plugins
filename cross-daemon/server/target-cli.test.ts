@@ -206,12 +206,12 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     writeFileSync(replacement, original, { mode: 0o600 });
     unlinkSync(file);
     symlinkSync(replacement, file);
-    const refused = await run(["enable", ...common(s), "--name", "alpha"]);
+    const refused = await run(["disable", ...common(s), "--name", "alpha"]);
     expect(refused.code).not.toBe(0);
     expect(readFileSync(replacement)).toEqual(original);
     unlinkSync(file);
     writeFileSync(file, original, { mode: 0o600 });
-    expect((await run(["enable", ...common(s), "--name", "alpha"])).code).not.toBe(0);
+    expect((await run(["disable", ...common(s), "--name", "alpha"])).code).toBe(0);
     expect(existsSync(file)).toBe(true);
   });
 
