@@ -94,7 +94,10 @@ describe("serveTools", () => {
       const socket = createConnection(socketPath);
       let body = "";
       let trickle: ReturnType<typeof setInterval> | undefined;
+      let settled = false;
       const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
         if (trickle) clearInterval(trickle);
         if (error) reject(error);
         else resolve(body);
@@ -102,6 +105,7 @@ describe("serveTools", () => {
       socket.setEncoding("utf8");
       socket.on("data", (chunk) => (body += chunk));
       socket.on("end", () => finish());
+      socket.on("close", () => finish(body ? undefined : new Error("socket closed without a reply")));
       socket.on("error", (error) => { if (!body) finish(error); });
       trickle = setInterval(() => socket.write('{"type":"call",'), 5);
     });

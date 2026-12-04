@@ -94,12 +94,14 @@ export function serveTools(socketPath: string, tools: Tools, targetExecutor?: Ta
     let replied = false;
     const requestAbort = new AbortController();
     let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
+    let destroyTimer: ReturnType<typeof setTimeout> | undefined;
     const reject = (message: string) => {
       if (rejected) return;
       rejected = true;
       replied = true;
       requestAbort.abort();
       socket.end(encodeReply({ error: message }, maxReplyBytes), () => socket.destroy());
+      destroyTimer = setTimeout(() => socket.destroy(), 100);
     };
     socket.setEncoding("utf8");
     socket.setTimeout(readTimeoutMs, () => {
@@ -130,6 +132,7 @@ export function serveTools(socketPath: string, tools: Tools, targetExecutor?: Ta
     socket.on("error", (error) => console.warn("cross-daemon: tool connection failed", error));
     socket.on("close", () => {
       if (lifetimeTimer) clearTimeout(lifetimeTimer);
+      if (destroyTimer) clearTimeout(destroyTimer);
       requestAbort.abort();
       sockets.delete(socket);
     });
