@@ -47,7 +47,7 @@ describe("relay carrier", () => {
     const carrier = createRelayCarrier({
       clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", timeoutMs: 4_294_967_296,
       clientFactory: { create: () => ({
-        connect: async () => { await new Promise((resolve) => setTimeout(resolve, 10)); },
+        connect: async () => {},
         close: async () => {},
         getLastServerInfoMessage: () => ({ version: "0.18.2" }),
         invokePluginRpc: async (_plugin, _method, input) => {
@@ -369,11 +369,21 @@ describe("relay carrier", () => {
   });
 
   it("distinguishes read timeout from mutating outcome-unknown and never retries", async () => {
+    vi.useFakeTimers();
     let calls = 0;
-    const neverReplies = createRelayCarrier({ daemonVersion: "0.18.2", timeoutMs: 5, clientFactory: fakeFactory(async () => { calls += 1; return new Promise(() => {}); }) });
-    await expectCarrierError(neverReplies.call(peer, "read", null, { deadlineAt: Date.now() + 1000, mutating: false }), "timeout");
-    await expect(neverReplies.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true }))
-      .rejects.toMatchObject({ code: "outcome-unknown", requestId: expect.any(String) });
-    expect(calls).toBe(2);
+    try {
+      const neverReplies = createRelayCarrier({ daemonVersion: "0.18.2", timeoutMs: 5, clientFactory: fakeFactory(async () => { calls += 1; return new Promise(() => {}); }) });
+      const read = neverReplies.call(peer, "read", null, { deadlineAt: Date.now() + 1000, mutating: false });
+      const readExpectation = expectCarrierError(read, "timeout");
+      await vi.advanceTimersByTimeAsync(5);
+      await readExpectation;
+      const write = neverReplies.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true });
+      const writeExpectation = expect(write).rejects.toMatchObject({ code: "outcome-unknown", requestId: expect.any(String) });
+      await vi.advanceTimersByTimeAsync(5);
+      await writeExpectation;
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

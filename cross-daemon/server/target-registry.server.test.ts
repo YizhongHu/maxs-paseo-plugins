@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, targetRelayHandler, TargetRegistryError, type TargetFetchResponse } from "./target-registry.server";
 import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
@@ -129,8 +129,16 @@ describe("laptop target registry and executor", () => {
   it("maps manifest drift and timeout", async () => {
     const drift = setup({ deadlineMs: 500, onRequest: (q) => q.method === "tools/list" ? rpc(q.id, { tools: [{ name: "changed" }] }) : rpc(q.id, { content: [] }) });
     await expect(drift.executor.discover("local")).rejects.toMatchObject({ code: "manifest-drift" });
-    const timed = setup({ onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
-    await expect(timed.executor.discover("local")).rejects.toMatchObject({ code: "timeout" });
+    vi.useFakeTimers();
+    try {
+      const timed = setup({ onRequest: (_q, init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
+      const discovery = timed.executor.discover("local");
+      const discoveryExpectation = expect(discovery).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(500);
+      await discoveryExpectation;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects oversized requests and responses before forwarding results", async () => {
