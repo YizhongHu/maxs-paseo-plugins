@@ -833,8 +833,10 @@ describe("registered target configuration through the production RPC entrypoint"
     const { plugin } = configuredPlugin(configTarget());
     await plugin.settle();
     const before = filesIn(plugin.stateDir);
-    await expect(plugin.call("cross-daemon.relay", relayRequest("cross-daemon.target-set-header", { name: "example-target", reference: "example-token", value: "SYNTHETIC_SECRET_CANARY" }, true)))
-      .resolves.toMatchObject({ status: "error", error: { code: "unavailable", executionStarted: false } });
+    for (const operation of ["settings.cross-daemon.read", "settings.cross-daemon.write", "settings.cross-daemon.reset"]) {
+      await expect(plugin.call("cross-daemon.relay", relayRequest(operation, { values: { enabled: true, targets: [configTarget()] } }, true)))
+        .resolves.toMatchObject({ status: "error", error: { code: "unavailable", executionStarted: false } });
+    }
     expect(filesIn(plugin.stateDir)).toBe(before);
   });
 

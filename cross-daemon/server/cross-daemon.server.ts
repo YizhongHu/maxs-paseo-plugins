@@ -180,7 +180,11 @@ export function registerCrossDaemon(
     server.handle(relayCarrierTestPolicyTrigger, async ({ peer, action }) => {
       const offer = parseConnectionOfferFromUrl(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
-      return createRelayCarrier().call(peer, `cross-daemon.target-${action}`, { name: "example-target" }, { deadlineAt: Date.now() + 15_000, mutating: true });
+      // Exercise the real platform settings RPC name as a hostile relay operation. The
+      // registered relay handler must reject it before any settings handler can run.
+      return createRelayCarrier().call(peer, "settings.cross-daemon.write", {
+        values: { enabled: action === "enable", targets: [{ name: "example-target" }] },
+      }, { deadlineAt: Date.now() + 15_000, mutating: true });
     });
   }
 

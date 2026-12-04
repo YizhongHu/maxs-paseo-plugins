@@ -378,7 +378,7 @@ describe("real isolated-daemon relay carrier", () => {
       }
     }));
     expect(policyOutcomes.every((outcome) => outcome.includes("relay carrier is unavailable"))).toBe(true);
-    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS create/change/enable=denied disabled=not-contacted; exitCode=0`);
+    console.log(`REAL_DAEMON_TARGET_POLICY_SUMMARY PASS settings.cross-daemon.write(create/change/enable)=denied disabled=not-contacted; exitCode=0`);
     const slowOutcome = await (async () => {
       try {
         return { ok: true, text: JSON.stringify(await invokePlugin(a, "cross-daemon.test-target-trigger", request("tools/call", "test-alpha", "alpha_echo", "slow"))) };
