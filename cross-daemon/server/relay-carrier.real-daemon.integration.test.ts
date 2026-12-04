@@ -465,6 +465,47 @@ describe("real isolated-daemon relay carrier", () => {
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
   }, 300_000);
 
+  it.skipIf(!enabled)("injects a remote target through the production agent launch path", async () => {
+    const alpha = await startMcpTarget("alpha_echo", "ALPHA");
+    const homeA = await mkdtemp("/tmp/cd-injection-a-");
+    const homeB = await mkdtemp("/tmp/cd-injection-b-");
+    homes.push(homeA, homeB);
+    const portA = await reservePort();
+    const portB = await reservePort();
+    await configure(homeA, portA);
+    await configure(homeB, portB);
+    await startDaemon(homeA, portA);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeA);
+    await startDaemon(homeB, portB);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: true, headerRefs: {} }]);
+    await installCrossDaemon(homeB);
+    const a = await pairing(homeA);
+    const b = await pairing(homeB);
+    const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+    await setRelayEnabled(a, true);
+    await setRelayEnabled(b, true);
+    await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
+    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
+    const createdAgent = await createRealAgent(a, homeA);
+    expect(createdAgent.id).toEqual(expect.any(String));
+    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", `target-proxy-remote-${peer.serverId}-test-alpha.cjs`);
+    const injected = await runInjectedProxy({ command: process.execPath, args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } }, "alpha_echo");
+    expect(injected.tools).toEqual(alpha.tools);
+    expect(injected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
+    await rm(proxyPath, { force: true });
+    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: alpha.manifest, tools: alpha.tools }, enabled: false, headerRefs: {} }]);
+    const disabledAgent = await createRealAgent(a, homeA);
+    expect(disabledAgent.id).toEqual(expect.any(String));
+    expect(existsSync(proxyPath)).toBe(false);
+    await writeTargets(homeB, [{ name: "test-alpha", url: alpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: null, enabled: false, headerRefs: {} }]);
+    const unpinnedAgent = await createRealAgent(a, homeA);
+    expect(unpinnedAgent.id).toEqual(expect.any(String));
+    expect(existsSync(proxyPath)).toBe(false);
+    console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS tools=${injected.tools.length} schemas=exact disabled=no-server unpinned=no-server; exitCode=0`);
+  }, 300_000);
+
   it.skipIf(!enabled)("forwards two real Streamable HTTP MCP targets through A -> B -> A", async () => {
     const alpha = await startMcpTarget("alpha_echo", "ALPHA", undefined, { slowMs: 3_000, controlSlowMs: 100 });
     const beta = await startMcpTarget("beta_echo", "BETA", "SYNTHETIC_BETA_AUTH_CANARY");
@@ -517,25 +558,6 @@ describe("real isolated-daemon relay carrier", () => {
     createTargetHeaderStore(stateDirB, createPasswordSealer(readDaemonSecretKey(homeB)))
       .write("test-beta", "beta-token", "SYNTHETIC_BETA_AUTH_CANARY");
     await writeTargets(homeB, [registered, registeredBeta, registeredDisabled]);
-    await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
-    await setRemoteTargets(a, [{ peer: peer.serverId, target: "test-alpha" }]);
-    const createdAgent = await createRealAgent(a, homeA);
-    expect(createdAgent.id).toEqual(expect.any(String));
-    const proxyPath = resolve(homeA, "plugin-data", "cross-daemon", `target-proxy-remote-${peer.serverId}-test-alpha.cjs`);
-    const injection = { command: process.execPath, args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } };
-    const injected = await runInjectedProxy(injection, "alpha_echo");
-    expect(injected.tools).toEqual(alpha.tools);
-    expect(injected.call).toEqual({ content: [{ type: "text", text: "ALPHA:through-injection" }] });
-    await rm(proxyPath, { force: true });
-    await writeTargets(homeB, [{ ...registered, enabled: false }, registeredBeta, registeredDisabled]);
-    const disabledAgent = await createRealAgent(a, homeA);
-    expect(disabledAgent.id).toEqual(expect.any(String));
-    expect(existsSync(proxyPath)).toBe(false);
-    await writeTargets(homeB, [{ ...registered, manifest: null, enabled: false }, registeredBeta, registeredDisabled]);
-    const unpinnedAgent = await createRealAgent(a, homeA);
-    expect(unpinnedAgent.id).toEqual(expect.any(String));
-    expect(existsSync(proxyPath)).toBe(false);
-    console.log(`REAL_DAEMON_INJECTION_SUMMARY PASS tools=${injected.tools.length} schemas=exact disabled=no-server unpinned=no-server; exitCode=0`);
     const request = (kind: "tools/list" | "tools/call", target: "test-alpha" | "test-beta" | "test-disabled", name?: string, value = "through-carrier") => ({
       peer,
       request: kind === "tools/list"
