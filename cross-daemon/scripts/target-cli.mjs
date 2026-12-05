@@ -8,7 +8,6 @@ import {
   fchmodSync,
   fsyncSync,
   fstatSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -59,30 +58,34 @@ function checkOwnerStat(stat, label) {
   }
 }
 
-function readOwnerJson(file, empty) {
+function readOwnerJsonSnapshot(file, empty) {
   let fd;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if (error?.code === "ENOENT") return empty;
+    if (error?.code === "ENOENT") return { value: empty, hash: null };
     fail("local state is unreadable");
   }
   try {
     checkOwnerStat(fstatSync(fd), "local state");
-    let text;
+    let bytes;
     try {
-      text = readFileSync(fd, "utf8");
+      bytes = readFileSync(fd);
     } catch {
       fail("local state is unreadable");
     }
     try {
-      return JSON.parse(text);
+      return { value: JSON.parse(bytes.toString("utf8")), hash: createHash("sha256").update(bytes).digest("hex") };
     } catch {
       fail("local state is invalid");
     }
   } finally {
     closeSync(fd);
   }
+}
+
+function readOwnerJson(file, empty) {
+  return readOwnerJsonSnapshot(file, empty).value;
 }
 
 function assertWritableTarget(file) {
@@ -96,7 +99,7 @@ function assertWritableTarget(file) {
   }
 }
 
-function writeOwnerJson(file, value) {
+function writeOwnerJson(file, value, expectedHash) {
   ensureDir(dirname(file));
   assertWritableTarget(file);
   const temp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
@@ -112,6 +115,7 @@ function writeOwnerJson(file, value) {
     // rename replaces a pathname, never follows a symlink. The check makes an existing
     // symlink an explicit error while the lock prevents cooperating writers from racing.
     assertWritableTarget(file);
+    if (expectedHash !== undefined && readOwnerJsonSnapshot(file, undefined).hash !== expectedHash) fail("local state changed; retry the command");
     renameSync(temp, file);
     const dirFd = openSync(dirname(file), constants.O_RDONLY);
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
@@ -142,7 +146,19 @@ async function withLock(stateDir, action) {
     } catch (error) {
       if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
       if (error?.code !== "EEXIST") fail("state lock is unavailable");
-      recoverDeadLock(lock);
+      let lockFd;
+      try {
+        lockFd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        checkOwnerStat(fstatSync(lockFd), "state lock");
+        const owner = Number(readFileSync(lockFd, "utf8").trim());
+        try { process.kill(owner, 0); } catch (probeError) {
+          if (probeError?.code === "ESRCH") fail("state lock is held by a dead process; run unlock after confirming no CLI is active");
+        }
+      } catch (lockError) {
+        if (lockError?.code !== "ENOENT") throw lockError;
+      } finally {
+        if (lockFd !== undefined) closeSync(lockFd);
+      }
       if (Date.now() - started > 15_000) fail("state is busy");
       await sleep(10);
     }
@@ -154,30 +170,27 @@ async function withLock(stateDir, action) {
   }
 }
 
-function recoverDeadLock(lock) {
+function unlock(stateDir) {
+  ensureDir(stateDir);
+  const lock = join(stateDir, LOCK_NAME);
   let fd;
   try {
     fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    checkOwnerStat(stat, "state lock");
+    checkOwnerStat(fstatSync(fd), "state lock");
     const pid = Number(readFileSync(fd, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) return;
-    try { process.kill(pid, 0); return; } catch (error) { if (error?.code !== "ESRCH") return; }
-    const stale = `${lock}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
-    try {
-      linkSync(lock, stale);
-      const linked = lstatSync(stale);
-      const current = lstatSync(lock);
-      if (linked.dev !== stat.dev || linked.ino !== stat.ino || current.dev !== stat.dev || current.ino !== stat.ino) return;
-      unlinkSync(lock);
-    } finally {
-      try { unlinkSync(stale); } catch {}
+    if (!Number.isSafeInteger(pid) || pid <= 0) fail("state lock is invalid");
+    try { process.kill(pid, 0); fail("state lock is active"); } catch (error) {
+      if (error instanceof CliError) throw error;
+      if (error?.code !== "ESRCH") fail("state lock status is unavailable");
     }
   } catch (error) {
-    if (error?.code !== "ENOENT" && error?.code !== "EEXIST") fail("state lock is unsafe");
+    if (error?.code === "ENOENT") return false;
+    throw error;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+  unlinkSync(lock);
+  return true;
 }
 
 function isObject(value) {
@@ -255,8 +268,12 @@ function configPath(stateDir) { return join(stateDir, "targets.json"); }
 function headerPath(stateDir) { return join(stateDir, "target-headers.json"); }
 
 function readConfig(stateDir) {
-  const value = readOwnerJson(configPath(stateDir), { version: VERSION, targets: [] });
-  return parseConfig(value);
+  return readConfigSnapshot(stateDir).config;
+}
+
+function readConfigSnapshot(stateDir) {
+  const snapshot = readOwnerJsonSnapshot(configPath(stateDir), { version: VERSION, targets: [] });
+  return { config: parseConfig(snapshot.value), hash: snapshot.hash };
 }
 
 function parseHeaders(value) {
@@ -274,7 +291,12 @@ function parseHeaders(value) {
 }
 
 function readHeaders(stateDir) {
-  return parseHeaders(readOwnerJson(headerPath(stateDir), {}));
+  return readHeadersSnapshot(stateDir).headers;
+}
+
+function readHeadersSnapshot(stateDir) {
+  const snapshot = readOwnerJsonSnapshot(headerPath(stateDir), {});
+  return { headers: parseHeaders(snapshot.value), hash: snapshot.hash };
 }
 
 function readKey(file) {
@@ -446,21 +468,25 @@ function parseCommon(args) {
 
 async function main(argv) {
   if (argv.length === 0 || has(argv, "--help")) {
-    console.log("usage: paseo-cross-daemon-target <register|discover|approve|enable|disable|remove|header> --state-dir DIR ...");
+    console.log("usage: paseo-cross-daemon-target <register|discover|approve|enable|disable|remove|unlock|header> --state-dir DIR ...");
     return;
   }
   const [command, ...args] = argv;
   const common = parseCommon(args);
   const file = configPath(common.stateDir);
+  if (command === "unlock") {
+    console.log(JSON.stringify({ ok: true, unlocked: unlock(common.stateDir) }));
+    return;
+  }
   if (command === "register") {
     const name = validName(option(args, "--name", true));
     const url = validUrl(option(args, "--url", true));
     await withLock(common.stateDir, async () => {
-      const config = readConfig(common.stateDir);
+      const { config, hash } = readConfigSnapshot(common.stateDir);
       if (config.targets.some((target) => target.name === name)) fail("target registration already exists");
       if (config.targets.length >= MAX_TARGETS) fail("target registration limit reached");
       const next = parseRegistration({ name, url, deadlineMs: numericOption(args, "--deadline-ms"), maxRequestBytes: numericOption(args, "--max-request-bytes"), maxResponseBytes: numericOption(args, "--max-response-bytes"), manifest: null, enabled: false, headerRefs: {} });
-      writeOwnerJson(file, { version: VERSION, targets: [...config.targets, next] });
+      writeOwnerJson(file, { version: VERSION, targets: [...config.targets, next] }, hash);
     });
     console.log(JSON.stringify({ ok: true, name }));
     return;
@@ -468,7 +494,7 @@ async function main(argv) {
   if (command === "discover") {
     const name = validName(option(args, "--name", true));
     const result = await withLock(common.stateDir, async () => {
-      const config = readConfig(common.stateDir);
+      const { config, hash } = readConfigSnapshot(common.stateDir);
       const target = findTarget(config, name);
       const key = Object.keys(target.headerRefs).length > 0 ? readKey(common.keyFile) : undefined;
       return discoverTarget(target, readHeaders(common.stateDir), key);
@@ -480,13 +506,13 @@ async function main(argv) {
     const name = validName(option(args, "--name", true));
     const shown = await readManifest(args);
     const result = await withLock(common.stateDir, async () => {
-      const config = readConfig(common.stateDir);
+      const { config, hash } = readConfigSnapshot(common.stateDir);
       const target = findTarget(config, name);
       const key = Object.keys(target.headerRefs).length > 0 ? readKey(common.keyFile) : undefined;
       const current = await discoverTarget(target, readHeaders(common.stateDir), key);
       if (JSON.stringify(canonical(shown)) !== JSON.stringify(canonical(current))) fail("manifest changed; approval was not applied");
       const next = config.targets.map((candidate) => candidate.name === name ? { ...candidate, manifest: current, enabled: false } : candidate);
-      writeOwnerJson(file, { version: VERSION, targets: next });
+      writeOwnerJson(file, { version: VERSION, targets: next }, hash);
       return current.version;
     });
     console.log(JSON.stringify({ ok: true, name, manifest: result }));
@@ -495,7 +521,7 @@ async function main(argv) {
   if (["enable", "disable", "remove"].includes(command)) {
     const name = validName(option(args, "--name", true));
     await withLock(common.stateDir, async () => {
-      const config = readConfig(common.stateDir);
+      const { config, hash } = readConfigSnapshot(common.stateDir);
       const target = findTarget(config, name);
       let targets;
       if (command === "remove") targets = config.targets.filter((candidate) => candidate.name !== name);
@@ -503,11 +529,11 @@ async function main(argv) {
         if (command === "enable" && target.manifest === null) fail("target must be approved before it can be enabled");
         targets = config.targets.map((candidate) => candidate.name === name ? { ...candidate, enabled: command === "enable" } : candidate);
       }
-      writeOwnerJson(file, { version: VERSION, targets });
+      writeOwnerJson(file, { version: VERSION, targets }, hash);
       if (command === "remove") {
-        const headers = readHeaders(common.stateDir);
+        const { headers, hash: headerHash } = readHeadersSnapshot(common.stateDir);
         delete headers[name];
-        writeOwnerJson(headerPath(common.stateDir), headers);
+        writeOwnerJson(headerPath(common.stateDir), headers, headerHash);
       }
       void target;
     });
@@ -524,13 +550,13 @@ async function main(argv) {
       if (!/^[^\r\n]{1,128}$/.test(header)) fail("header name is invalid");
       const secret = await readSecret(args);
       await withLock(common.stateDir, async () => {
-        const config = readConfig(common.stateDir);
+        const { config, hash } = readConfigSnapshot(common.stateDir);
         const target = findTarget(config, name);
-        const headers = readHeaders(common.stateDir);
+        const { headers, hash: headerHash } = readHeadersSnapshot(common.stateDir);
         headers[name] = { ...(headers[name] ?? Object.create(null)), [reference]: seal(key, secret) };
         const targets = config.targets.map((candidate) => candidate.name === name ? { ...candidate, headerRefs: { ...candidate.headerRefs, [header]: reference } } : candidate);
-        writeOwnerJson(headerPath(common.stateDir), headers);
-        writeOwnerJson(file, { version: VERSION, targets });
+        writeOwnerJson(headerPath(common.stateDir), headers, headerHash);
+        writeOwnerJson(file, { version: VERSION, targets }, hash);
         void target;
       });
       console.log(JSON.stringify({ ok: true, name, reference }));
@@ -538,9 +564,9 @@ async function main(argv) {
     }
     if (subcommand === "delete") {
       await withLock(common.stateDir, async () => {
-        const config = readConfig(common.stateDir);
+        const { config, hash } = readConfigSnapshot(common.stateDir);
         findTarget(config, name);
-        const headers = readHeaders(common.stateDir);
+        const { headers, hash: headerHash } = readHeadersSnapshot(common.stateDir);
         if (headers[name]) {
           delete headers[name][reference];
           if (Object.keys(headers[name]).length === 0) delete headers[name];
@@ -548,8 +574,8 @@ async function main(argv) {
         const targets = config.targets.map((candidate) => candidate.name === name
           ? { ...candidate, headerRefs: Object.fromEntries(Object.entries(candidate.headerRefs).filter(([, value]) => value !== reference)) }
           : candidate);
-        writeOwnerJson(headerPath(common.stateDir), headers);
-        writeOwnerJson(file, { version: VERSION, targets });
+        writeOwnerJson(headerPath(common.stateDir), headers, headerHash);
+        writeOwnerJson(file, { version: VERSION, targets }, hash);
       });
       console.log(JSON.stringify({ ok: true, name, reference, deleted: true }));
       return;

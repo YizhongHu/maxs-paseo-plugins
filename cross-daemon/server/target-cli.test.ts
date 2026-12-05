@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -50,8 +50,8 @@ function run(args: string[], input?: string, env: NodeJS.ProcessEnv = {}): Promi
   });
 }
 
-function start(args: string[]) {
-  const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+function start(args: string[], env: NodeJS.ProcessEnv = {}) {
+  const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env } });
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   child.stdout.on("data", (chunk) => stdout.push(Buffer.from(chunk)));
@@ -309,7 +309,7 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
   it("serializes concurrent registrations without losing updates", async () => {
     const s = state();
     const results = await Promise.all(Array.from({ length: 12 }, (_, index) => run(["register", ...common(s), "--name", `target-${index}`, "--url", "http://127.0.0.1:1234/mcp"])));
-    expect(results.every((result) => result.code === 0)).toBe(true);
+    expect(results.every((result) => result.code === 0), results.map((result) => `${result.code}:${result.stderr.trim()}`).join(" | ")).toBe(true);
     expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(Array.from({ length: 12 }, (_, index) => `target-${index}`).sort());
     expect((await import("node:fs")).readdirSync(s.stateDir).filter((name) => name.endsWith(".tmp") || name === ".target-config.lock")).toEqual([]);
   });
@@ -399,8 +399,48 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     expect(second.child.exitCode).toBeNull();
     first.child.kill("SIGKILL");
     await first.done;
-    expect((await second.done).code).toBe(0);
+    expect((await second.done).code).not.toBe(0);
+    expect((await run(["unlock", ...common(s)])).code).toBe(0);
+    expect((await run(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"])).code).toBe(0);
     expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name)).toEqual(["alpha", "beta"]);
     await new Promise<void>((resolve) => hanging.close(() => resolve()));
+  });
+
+  it("never lets two stale-lock recoverers remove a successor lock", async () => {
+    const s = state();
+    const lock = join(s.stateDir, ".target-config.lock");
+    const aChecked = join(s.root, "a-checked");
+    const bRead = join(s.root, "b-read");
+    const releaseA = join(s.root, "release-a");
+    const releaseB = join(s.root, "release-b");
+    mkdirSync(s.stateDir, { recursive: true, mode: 0o700 });
+    const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise<void>((resolve) => dead.once("close", () => resolve()));
+    writeFileSync(lock, `${dead.pid}\n`, { mode: 0o600 });
+    const waitFor = async (file: string) => {
+      for (let attempt = 0; attempt < 500 && !existsSync(file); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      return existsSync(file);
+    };
+    const preloadA = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const lock=${JSON.stringify(lock)}, checked=${JSON.stringify(aChecked)}, release=${JSON.stringify(releaseA)}; const real=fs.lstatSync; let once=false; fs.lstatSync=(path,...args)=>{ const result=real(path,...args); if(path===lock&&!once){ once=true; fs.writeFileSync(checked,"1"); while(!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); } return result; }; syncBuiltinESMExports();`;
+    const preloadB = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const read=${JSON.stringify(bRead)}, release=${JSON.stringify(releaseB)}; const real=fs.readFileSync; let once=false; fs.readFileSync=(file,...args)=>{ const value=real(file,...args); if(typeof file==="number"&&!once&&String(value).includes('"targets"')){ once=true; fs.writeFileSync(read,"1"); while(!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); } return value; }; syncBuiltinESMExports();`;
+    const first = start(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"], { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preloadA)}` });
+    const interleaving = await waitFor(aChecked);
+    if (interleaving) {
+      const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"], { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preloadB)}` });
+      expect(await waitFor(bRead)).toBe(true);
+      expect(readFileSync(lock, "utf8")).toBe(`${second.child.pid}\n`);
+      writeFileSync(releaseA, "1");
+      const firstResult = await first.done;
+      writeFileSync(releaseB, "1");
+      const secondResult = await second.done;
+      expect(firstResult.code).toBe(0);
+      expect(secondResult.code).toBe(0);
+      expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(["alpha", "beta"]);
+    } else {
+      const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"]);
+      expect((await first.done).code).not.toBe(0);
+      expect((await second.done).code).not.toBe(0);
+      expect(readLocalTargetConfig(s.stateDir).targets).toEqual([]);
+    }
   });
 });

@@ -361,7 +361,8 @@ against a malicious paired peer.
 
 The package ships `paseo-cross-daemon-target`, a local command that is the only supported writer for
 the registration file and sealed header store. It takes an isolated state directory and key file,
-and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, and `header set|delete`.
+and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, `unlock`, and
+`header set|delete`.
 Discovery contacts only `http` or `https` targets whose exact host is `localhost`, `127.0.0.1`,
 or `[::1]`; userinfo, aliases such as `127.1`, wildcard addresses, and redirects are refused.
 Approval compares the exact
@@ -377,8 +378,12 @@ paseo-cross-daemon-target discover --state-dir ./state --name example-target > m
 paseo-cross-daemon-target approve --state-dir ./state --name example-target --manifest-file manifest.json
 ```
 
-The command writes owner-only files atomically and serializes concurrent updates. A pairing-link
-holder has broad daemon control as a platform limit; this local boundary is defense-in-depth.
+The command writes owner-only files atomically and serializes concurrent updates. A dead process
+does not cause automatic lock removal: the command reports a stale lock, and `unlock` removes it
+only after verifying that the recorded PID is no longer running. Use `unlock` only after confirming
+that no other CLI run is active. Each update also compares the on-disk snapshot it read before
+renaming, and aborts with a retryable error if the state changed. A pairing-link holder has broad
+daemon control as a platform limit; this local boundary is defense-in-depth.
 
 After adding the package with `paseo plugin add npm:paseo-cross-daemon` (or a release that includes
 the target CLI), create a disabled
