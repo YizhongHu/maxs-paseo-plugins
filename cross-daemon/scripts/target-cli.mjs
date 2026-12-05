@@ -8,6 +8,7 @@ import {
   fchmodSync,
   fsyncSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -31,6 +32,7 @@ const DEFAULT_DEADLINE = 30_000;
 const DEFAULT_RESPONSE = contract.defaultResponseBytes;
 const MCP_VERSION = contract.mcpProtocolVersion;
 const LOCK_NAME = ".target-config.lock";
+const LOCK_MANUAL = "after confirming no CLI is active, remove the lock entry";
 const SEAL_PURPOSE = contract.sealPurpose;
 
 class CliError extends Error {}
@@ -131,42 +133,104 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sameInode(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function validateLockStat(stat) {
+  if (!stat.isFile() || (stat.mode & 0o777) !== OWNER_FILE || (currentUid() !== undefined && stat.uid !== currentUid())) {
+    fail(`state lock is unsafe; ${LOCK_MANUAL}`);
+  }
+}
+
+function claimLock(lock, expectedStat) {
+  const claimed = `${lock}.${process.pid}.${randomBytes(8).toString("hex")}.unlock`;
+  try {
+    renameSync(lock, claimed);
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    fail(`state lock status is unavailable; retry after confirming no CLI is active`);
+  }
+  try {
+    const claimedStat = lstatSync(claimed);
+    if (!sameInode(claimedStat, expectedStat)) {
+      try { linkSync(claimed, lock); } catch (restoreError) {
+        if (restoreError?.code !== "EEXIST") fail(`state lock status is unavailable; retry after confirming no CLI is active`);
+      }
+      try { unlinkSync(claimed); } catch {}
+      fail(`state lock changed; retry after confirming no CLI is active`);
+    }
+    unlinkSync(claimed);
+    return true;
+  } catch (error) {
+    try { linkSync(claimed, lock); } catch {}
+    try { unlinkSync(claimed); } catch {}
+    if (error instanceof CliError) throw error;
+    fail(`state lock status is unavailable; retry after confirming no CLI is active`);
+  }
+}
+
+function releaseLock(lock, ownerStat) {
+  try {
+    const currentStat = lstatSync(lock);
+    if (sameInode(currentStat, ownerStat)) unlinkSync(lock);
+  } catch {}
+}
+
 async function withLock(stateDir, action) {
   ensureDir(stateDir);
   const lock = join(stateDir, LOCK_NAME);
   const started = Date.now();
   let fd;
+  let ownerStat;
   while (true) {
     try {
       fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, OWNER_FILE);
       writeFileSync(fd, `${process.pid}\n`, "utf8");
       fsyncSync(fd);
+      ownerStat = fstatSync(fd);
       closeSync(fd);
+      fd = undefined;
       break;
     } catch (error) {
       if (fd !== undefined) { try { closeSync(fd); } catch {} fd = undefined; }
-      if (error?.code !== "EEXIST") fail("state lock is unavailable");
+      if (error?.code !== "EEXIST") fail("state lock is unavailable; retry after confirming no CLI is active");
       let lockFd;
       try {
         lockFd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        checkOwnerStat(fstatSync(lockFd), "state lock");
-        const owner = Number(readFileSync(lockFd, "utf8").trim());
-        try { process.kill(owner, 0); } catch (probeError) {
-          if (probeError?.code === "ESRCH") fail("state lock is held by a dead process; run unlock after confirming no CLI is active");
+        const lockStat = fstatSync(lockFd);
+        validateLockStat(lockStat);
+        const ownerText = readFileSync(lockFd, "utf8").trim();
+        if (/^\d+$/.test(ownerText)) {
+          const owner = Number(ownerText);
+          if (Number.isSafeInteger(owner) && owner > 0) {
+            try { process.kill(owner, 0); } catch (probeError) {
+              if (probeError?.code === "ESRCH") {
+                let pathStat;
+                try { pathStat = lstatSync(lock); } catch (pathError) {
+                  if (pathError?.code === "ENOENT") continue;
+                  fail(`state lock status is unavailable; retry after confirming no CLI is active`);
+                }
+                if (!sameInode(pathStat, lockStat)) continue;
+                fail("state lock is held by a dead process; run unlock after confirming no CLI is active");
+              }
+            }
+          }
         }
       } catch (lockError) {
-        if (lockError?.code !== "ENOENT") throw lockError;
+        if (lockError instanceof CliError) throw lockError;
+        if (lockError?.code !== "ENOENT") fail(`state lock status is unavailable; retry after confirming no CLI is active`);
       } finally {
         if (lockFd !== undefined) closeSync(lockFd);
       }
-      if (Date.now() - started > 15_000) fail("state is busy");
+      if (Date.now() - started > 15_000) fail("state is busy; retry after the other CLI exits");
       await sleep(10);
     }
   }
   try {
     return await action();
   } finally {
-    try { unlinkSync(lock); } catch {}
+    releaseLock(lock, ownerStat);
   }
 }
 
@@ -175,22 +239,28 @@ function unlock(stateDir) {
   const lock = join(stateDir, LOCK_NAME);
   let fd;
   try {
+    const pathStat = lstatSync(lock);
+    if (pathStat.isSymbolicLink()) return claimLock(lock, pathStat);
+    validateLockStat(pathStat);
     fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    checkOwnerStat(fstatSync(fd), "state lock");
-    const pid = Number(readFileSync(fd, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) fail("state lock is invalid");
-    try { process.kill(pid, 0); fail("state lock is active"); } catch (error) {
+    const lockStat = fstatSync(fd);
+    validateLockStat(lockStat);
+    const ownerText = readFileSync(fd, "utf8").trim();
+    if (!/^\d+$/.test(ownerText)) return claimLock(lock, lockStat);
+    const pid = Number(ownerText);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return claimLock(lock, lockStat);
+    try { process.kill(pid, 0); fail("state lock is active; wait for the CLI to exit"); } catch (error) {
       if (error instanceof CliError) throw error;
-      if (error?.code !== "ESRCH") fail("state lock status is unavailable");
+      if (error?.code !== "ESRCH") fail("state lock status is unavailable; retry after confirming no CLI is active");
     }
+    return claimLock(lock, lockStat);
   } catch (error) {
     if (error?.code === "ENOENT") return false;
-    throw error;
+    if (error instanceof CliError) throw error;
+    fail(`state lock status is unavailable; retry after confirming no CLI is active`);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  unlinkSync(lock);
-  return true;
 }
 
 function isObject(value) {

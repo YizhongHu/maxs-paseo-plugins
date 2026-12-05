@@ -61,6 +61,22 @@ function start(args: string[], env: NodeJS.ProcessEnv = {}) {
   return { child, done };
 }
 
+function barrierEnv(fn: string, when: string, flag: string, release: string, before = false): NodeJS.ProcessEnv {
+  const pause = `once=true; fs.writeFileSync(${JSON.stringify(flag)}, "1"); while(!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);`;
+  const code = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const real=fs.${fn}; const when=(${when}); let once=false; fs.${fn}=(...args)=>{ ${before ? `if(!once&&when(args,undefined)){${pause}}` : ""} const result=real(...args); ${before ? "" : `if(!once&&when(args,result)){${pause}}`} return result; }; syncBuiltinESMExports();`;
+  return { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(code)}` };
+}
+
+function casBarrierEnv(flag: string, release: string): NodeJS.ProcessEnv {
+  const code = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const real=fs.readFileSync; let reads=0; fs.readFileSync=(...args)=>{ const result=real(...args); if(typeof args[0]==="number"&&String(result).includes('"targets"')&&++reads===1){ fs.writeFileSync(${JSON.stringify(flag)}, "1"); while(!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5); } return result; }; syncBuiltinESMExports();`;
+  return { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(code)}` };
+}
+
+async function waitForFile(file: string, attempts = 800) {
+  for (let attempt = 0; attempt < attempts && !existsSync(file); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  return existsSync(file);
+}
+
 async function fakeTarget(options: { authorization?: string } = {}) {
   let tools: unknown[] = [{ name: "alpha", description: "synthetic", inputSchema: { type: "object" } }];
   let requestCount = 0;
@@ -406,41 +422,81 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     await new Promise<void>((resolve) => hanging.close(() => resolve()));
   });
 
-  it("never lets two stale-lock recoverers remove a successor lock", async () => {
+  it("keeps waiting when a holder releases during dead-PID inspection", async () => {
+    const s = state();
+    const lockRead = "(a,r)=>typeof a[0]===\"number\"&&/^\\d*\\n?$/.test(String(r))";
+    const first = start(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"], barrierEnv("fsyncSync", "()=>true", join(s.root, "first-locked"), join(s.root, "release-first")));
+    expect(await waitForFile(join(s.root, "first-locked"))).toBe(true);
+    const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"], barrierEnv("readFileSync", lockRead, join(s.root, "second-read"), join(s.root, "release-second")));
+    expect(await waitForFile(join(s.root, "second-read"))).toBe(true);
+    writeFileSync(join(s.root, "release-first"), "1");
+    expect((await first.done).code).toBe(0);
+    writeFileSync(join(s.root, "release-second"), "1");
+    expect((await second.done).code).toBe(0);
+    expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(["alpha", "beta"]);
+  });
+
+  it("does not let unlock claim a successor lock", async () => {
     const s = state();
     const lock = join(s.stateDir, ".target-config.lock");
-    const aChecked = join(s.root, "a-checked");
-    const bRead = join(s.root, "b-read");
-    const releaseA = join(s.root, "release-a");
-    const releaseB = join(s.root, "release-b");
-    mkdirSync(s.stateDir, { recursive: true, mode: 0o700 });
-    const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-    await new Promise<void>((resolve) => dead.once("close", () => resolve()));
-    writeFileSync(lock, `${dead.pid}\n`, { mode: 0o600 });
-    const waitFor = async (file: string) => {
-      for (let attempt = 0; attempt < 500 && !existsSync(file); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-      return existsSync(file);
-    };
-    const preloadA = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const lock=${JSON.stringify(lock)}, checked=${JSON.stringify(aChecked)}, release=${JSON.stringify(releaseA)}; const real=fs.lstatSync; let once=false; fs.lstatSync=(path,...args)=>{ const result=real(path,...args); if(path===lock&&!once){ once=true; fs.writeFileSync(checked,"1"); while(!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); } return result; }; syncBuiltinESMExports();`;
-    const preloadB = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const read=${JSON.stringify(bRead)}, release=${JSON.stringify(releaseB)}; const real=fs.readFileSync; let once=false; fs.readFileSync=(file,...args)=>{ const value=real(file,...args); if(typeof file==="number"&&!once&&String(value).includes('"targets"')){ once=true; fs.writeFileSync(read,"1"); while(!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); } return value; }; syncBuiltinESMExports();`;
-    const first = start(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"], { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preloadA)}` });
-    const interleaving = await waitFor(aChecked);
-    if (interleaving) {
-      const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"], { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preloadB)}` });
-      expect(await waitFor(bRead)).toBe(true);
-      expect(readFileSync(lock, "utf8")).toBe(`${second.child.pid}\n`);
-      writeFileSync(releaseA, "1");
-      const firstResult = await first.done;
-      writeFileSync(releaseB, "1");
-      const secondResult = await second.done;
-      expect(firstResult.code).toBe(0);
-      expect(secondResult.code).toBe(0);
-      expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(["alpha", "beta"]);
-    } else {
-      const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"]);
-      expect((await first.done).code).not.toBe(0);
-      expect((await second.done).code).not.toBe(0);
-      expect(readLocalTargetConfig(s.stateDir).targets).toEqual([]);
+    const lockRead = "(a,r)=>typeof a[0]===\"number\"&&/^\\d*\\n?$/.test(String(r))";
+    const first = start(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"], barrierEnv("fsyncSync", "()=>true", join(s.root, "first-locked"), join(s.root, "release-first")));
+    expect(await waitForFile(join(s.root, "first-locked"))).toBe(true);
+    const unlocker = start(["unlock", ...common(s)], barrierEnv("readFileSync", lockRead, join(s.root, "unlock-read"), join(s.root, "release-unlock")));
+    expect(await waitForFile(join(s.root, "unlock-read"))).toBe(true);
+    writeFileSync(join(s.root, "release-first"), "1");
+    expect((await first.done).code).toBe(0);
+    const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"], barrierEnv("renameSync", "a=>String(a[1]).endsWith('targets.json')", join(s.root, "second-pre-rename"), join(s.root, "release-second"), true));
+    expect(await waitForFile(join(s.root, "second-pre-rename"))).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe(`${second.child.pid}\n`);
+    writeFileSync(join(s.root, "release-unlock"), "1");
+    const unlockResult = await unlocker.done;
+    expect(unlockResult.code).not.toBe(0);
+    expect(unlockResult.stderr).toContain("state lock changed; retry");
+    expect(readFileSync(lock, "utf8")).toBe(`${second.child.pid}\n`);
+    const third = start(["register", ...common(s), "--name", "gamma", "--url", "http://127.0.0.1:1234/mcp"]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(third.child.exitCode).toBeNull();
+    writeFileSync(join(s.root, "release-second"), "1");
+    expect((await second.done).code).toBe(0);
+    expect((await third.done).code).toBe(0);
+    expect(readLocalTargetConfig(s.stateDir).targets.map((target) => target.name).sort()).toEqual(["alpha", "beta", "gamma"]);
+  });
+
+  it("aborts when the on-disk snapshot changes before rename", async () => {
+    const s = state();
+    expect((await run(["register", ...common(s), "--name", "alpha", "--url", "http://127.0.0.1:1234/mcp"])).code).toBe(0);
+    const config = join(s.stateDir, "targets.json");
+    const before = readFileSync(config, "utf8");
+    const second = start(["register", ...common(s), "--name", "beta", "--url", "http://127.0.0.1:1234/mcp"], casBarrierEnv(join(s.root, "cas-read"), join(s.root, "release")));
+    expect(await waitForFile(join(s.root, "cas-read"))).toBe(true);
+    writeFileSync(config, `${before}\n`);
+    writeFileSync(join(s.root, "release"), "1");
+    const result = await second.done;
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("local state changed; retry the command");
+    expect(readFileSync(config, "utf8")).toBe(`${before}\n`);
+    expect((await import("node:fs")).readdirSync(s.stateDir).filter((name) => name.endsWith(".tmp") || name === ".target-config.lock")).toEqual([]);
+  });
+
+  it("clears malformed lock entries without following symlinks", async () => {
+    for (const content of ["", "not-a-pid\n"]) {
+      const s = state();
+      mkdirSync(s.stateDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(s.stateDir, ".target-config.lock"), content, { mode: 0o600 });
+      const result = await run(["unlock", ...common(s)]);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).unlocked).toBe(true);
+      expect(existsSync(join(s.stateDir, ".target-config.lock"))).toBe(false);
     }
+    const s = state();
+    mkdirSync(s.stateDir, { recursive: true, mode: 0o700 });
+    const victim = join(s.root, "victim");
+    writeFileSync(victim, "keep\n", { mode: 0o600 });
+    symlinkSync(victim, join(s.stateDir, ".target-config.lock"));
+    const result = await run(["unlock", ...common(s)]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).unlocked).toBe(true);
+    expect(readFileSync(victim, "utf8")).toBe("keep\n");
   });
 });
