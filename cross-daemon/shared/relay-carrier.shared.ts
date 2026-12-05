@@ -4,8 +4,8 @@ import { peerSchema } from "./cross-daemon.shared";
 import { targetCallRequestSchema, targetListRequestSchema } from "./target-registry.shared";
 
 export const RELAY_CARRIER_PROTOCOL_VERSION = 1 as const;
-export const RELAY_CARRIER_CLIENT_VERSION = "0.18.2" as const;
-export const RELAY_CARRIER_DAEMON_VERSION = "0.18.2" as const;
+export const RELAY_CARRIER_CLIENT_VERSION = "0.19.1" as const;
+export const RELAY_CARRIER_DAEMON_VERSION = "0.19.1" as const;
 export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
 // Four MiB payloads pass with headroom; the eight MiB measurement remains the typed boundary case.
 export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 64 * 1024;

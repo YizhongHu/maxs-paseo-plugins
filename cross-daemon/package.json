@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-daemon",
-  "version": "0.11.0-relay.1",
+  "version": "0.11.0-relay.2",
   "description": "Let Paseo agents on different daemons list, message, start and archive each other.",
   "license": "MIT",
   "repository": {
@@ -35,7 +35,7 @@
     "test:real-daemon": "PASEO_REAL_DAEMON=1 vitest run server/relay-carrier.real-daemon.integration.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.18.2",
+    "@getpaseo/client": "0.19.1",
     "@getpaseo/plugin": "0.9.2",
     "@getpaseo/protocol": "0.9.2",
     "@modelcontextprotocol/sdk": "^1.32.2",

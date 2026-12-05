@@ -110,7 +110,7 @@ function startPlugin(
       },
       runLocal: async () => "[]",
     },
-    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: relayOptions.daemonVersion ?? "0.18.2" }),
+    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: relayOptions.daemonVersion ?? "0.19.1" }),
     ...(targetExecutor ? { targetExecutor } : {}),
     relayHandler: relayOptions.relayHandler,
     remoteTargetClient: relayOptions.remoteTargetClient,
@@ -526,7 +526,7 @@ describe("registered relay carrier handler", () => {
   });
 
   const startRelayPlugin = (relayHandler: RelayCarrierHandler, register = registerCrossDaemon) => startPlugin(on, [], undefined, true, testDaemonKey, undefined, register, {
-    daemonVersion: "0.18.2",
+    daemonVersion: "0.19.1",
     relayHandler,
   });
 
@@ -547,10 +547,10 @@ describe("registered relay carrier handler", () => {
   };
 
   it.each([
-    ["mismatched client SDK", "0.18.1", "0.18.2"],
-    ["unknown client SDK", null, "0.18.2"],
-    ["mismatched daemon", "0.18.2", "0.18.1"],
-    ["unknown daemon", "0.18.2", null],
+    ["mismatched client SDK", "0.18.1", "0.19.1"],
+    ["unknown client SDK", null, "0.19.1"],
+    ["mismatched daemon", "0.19.1", "0.18.1"],
+    ["unknown daemon", "0.19.1", null],
   ])("fails closed for a registered receiver with a $0 version", async (_label, clientSdkVersion, daemonVersion) => {
     const register = await registerWithPinnedVersions(clientSdkVersion, daemonVersion);
     const handler = vi.fn(async () => "unexpected");
@@ -608,8 +608,8 @@ describe("registered relay carrier handler", () => {
       throw new Error("adapter import failed");
     });
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2",
-      daemonVersion: "0.18.2",
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
       clientFactory: { create: () => adapter },
       log: () => {},
     });
@@ -657,7 +657,7 @@ describe("registered relay carrier handler", () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 150));
         },
         close: async () => {},
-        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async (_pluginId, _method, input) => {
           wrapperCalls += 1;
           return receiver.call("cross-daemon.relay", { ...(input as Record<string, unknown>), deadlineMs: 50 });
@@ -665,8 +665,8 @@ describe("registered relay carrier handler", () => {
       }),
     };
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2",
-      daemonVersion: "0.18.2",
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
       timeoutMs: 300,
       clientFactory,
       log: () => {},
@@ -994,11 +994,11 @@ describe("registered target configuration through the production RPC entrypoint"
     let releaseReceiver!: () => void;
     const receiverRelease = new Promise<void>((resolve) => { releaseReceiver = resolve; });
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: { create: () => ({
         connect: async () => {},
         close: async () => {},
-        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async (_plugin, _method, input) => {
           dispatched += 1;
           const response = await handleRelayCarrierRequest(input, async (request) => {

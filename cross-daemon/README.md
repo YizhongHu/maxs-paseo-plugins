@@ -1,7 +1,7 @@
 # Cross-daemon
 
 A [Paseo](https://paseo.sh) plugin that lets agents on different Paseo daemons list, message, start
-and archive each other. Requires **Paseo 0.18.2 or newer**, installed on every daemon that takes part.
+and archive each other. Requires **Paseo 0.19.1 or newer**, installed on every daemon that takes part.
 
 ## Switching a daemon on
 
@@ -82,19 +82,19 @@ pairing link and relay password are the transport gate. The receiver cannot see 
 so a per-peer allowlist cannot be enforced at the receiver; callers must retain the existing
 cross-daemon access policy as their local gate.
 
-The interim carrier is pinned to `@getpaseo/client` **0.18.2** and Paseo daemon/app **0.18.2**.
+The interim carrier is pinned to `@getpaseo/client` **0.19.1** and Paseo daemon/app **0.19.1**.
 The runtime SDK is resolved from the host daemon's packages using the same resolution as
-`importFromDaemon`; the real-daemon run loaded it from the host's Paseo 0.18.2 package. Both the
+`importFromDaemon`; the real-daemon run loaded it from the host's Paseo 0.19.1 package. Both the
 local SDK package and the peer daemon are checked before a call; unknown or mismatched versions log and
 fail with a typed `version-mismatch` error. The exact pin is recorded in `package-lock.json`,
-with npm integrity `sha512-MwEQta0SUlbd3ejeWPYkI+TLdugF/7XGaIlKvCIbtj/SUdb1dlTw21iGxzJgf0HaAqXbl7zedIO6kjlWgoDe0A==`,
+with npm integrity `sha512-9ORYPhhG/21dEPnevEN40QPrGx8+cFB2pKhYrNSL39kO7TbWEhLAHlu+eLEzfwdzedPCAGHP3UcmoQRyzscSQw==`,
 and the published typing evidence is
 `node_modules/@getpaseo/client/dist/daemon-client-core.d.ts`, SHA-256
-`d2745d082b4f17075b5ff3cc4449e23755f260c6c060985488b2c66387896072`, which declares
+`dec10cb1f6f9990883298aec8146d1054fbd748e1ab68321acef4ae383055896`, which declares
 `invokePluginRpc(pluginId, method, input): Promise<unknown>`.
 
 The plugin's `@getpaseo/plugin` and `@getpaseo/protocol` devDependencies remain at 0.9.2 because
-the carrier's only runtime dependency is the host daemon's 0.18.2 client adapter; the 0.9.2
+the carrier's only runtime dependency is the host daemon's 0.19.1 client adapter; the 0.9.2
 packages provide the existing plugin/protocol typings and are not used to resolve the host client.
 No existing test or typing relies on mixing those packages with the carrier's client pin.
 

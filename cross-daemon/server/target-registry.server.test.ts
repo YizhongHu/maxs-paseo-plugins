@@ -350,9 +350,9 @@ describe("laptop target registry and executor", () => {
       ? rpc(q.id, { tools })
       : (sends += 1, rpc(q.id, { content: [{ type: "text", text: "x".repeat(155) }] })) });
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: { create: () => ({
-        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(h.executor)),
       }) },
     });
@@ -503,8 +503,8 @@ describe("laptop target registry and executor", () => {
       return rpc(q.id, q.method === "tools/list" ? { tools: list } : { content: [{ type: "text", text: url.includes("43124") ? "A" : "B" }] }, { sessionId: "two-targets" });
     };
     const executor = createTargetExecutor({ registry, fetch: fetch as never });
-    const factory: RelayCarrierClientFactory = { create: () => ({ connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }), invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(executor)) }) };
-    const carrier = createRelayCarrier({ clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", clientFactory: factory, log: () => {} });
+    const factory: RelayCarrierClientFactory = { create: () => ({ connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }), invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(executor)) }) };
+    const carrier = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", clientFactory: factory, log: () => {} });
     const peer = { serverId: "srv_local", name: "local", link: "https://relay.test/peer" };
     const remote = createRemoteTargetClient(carrier);
     await expect(remote.listTools(peer, "first", firstManifest)).resolves.toEqual({ manifest: firstManifest, result: { tools: first } });
