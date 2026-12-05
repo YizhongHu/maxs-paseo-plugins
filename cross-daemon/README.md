@@ -307,6 +307,8 @@ Cancellation has three explicit boundaries: before dispatch it sends zero reques
 typed disabled/cancelled error with `executionStarted=false`; after dispatch but before a complete,
 validated reply it returns `outcome-unknown`; after a complete, validated reply it returns that real
 result even if cancellation is observed immediately afterward.
+Callers can distinguish the first case by the `unavailable` code with `executionStarted=false`, which
+means nothing was sent; `outcome-unknown` means the request may have run.
 The registered relay RPC wrapper passes the carrier deadline and abort signal into target execution;
 the target's shorter registration deadline is combined with that parent context. The relay receiver
 cannot authenticate the originating daemon or enforce a per-peer ACL: the pairing link and relay
@@ -384,6 +386,16 @@ only after verifying that the recorded PID is no longer running. Use `unlock` on
 that no other CLI run is active. Each update also compares the on-disk snapshot it read before
 renaming, and aborts with a retryable error if the state changed. A pairing-link holder has broad
 daemon control as a platform limit; this local boundary is defense-in-depth.
+
+#### Known limitations
+
+This command is designed for one local user. Concurrent runs are serialized by a lock, but
+simultaneous runs are not the supported workflow. Never run `unlock` while another run is active;
+it can remove a live lock and lose an update. If a stale lock's PID has been reused, `unlock`
+reports `state lock is active; wait for the CLI to exit`; after confirming that no run is active,
+remove `.target-config.lock` manually from the state directory. A run waiting behind an empty or
+unreadable lock reports `state is busy; retry after the other CLI exits`; if no run is active, use
+`unlock`, or remove `.target-config.lock` manually if `unlock` refuses.
 
 After adding the package with `paseo plugin add npm:paseo-cross-daemon` (or a release that includes
 the target CLI), create a disabled
