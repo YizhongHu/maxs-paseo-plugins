@@ -26,7 +26,7 @@ const peer = {
   password: "test-only-password",
 };
 
-function fakeFactory(invoke: RelayCarrierClient["invokePluginRpc"], version: string | null | undefined = "0.18.2"): RelayCarrierClientFactory {
+function fakeFactory(invoke: RelayCarrierClient["invokePluginRpc"], version: string | null | undefined = "0.19.1"): RelayCarrierClientFactory {
   return {
     create: () => ({
       connect: async () => {},
@@ -45,11 +45,11 @@ describe("relay carrier", () => {
   it("clamps caller deadlines, rejects receiver overflow, and emits no timer overflow warning", async () => {
     let sentDeadline = 0;
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", timeoutMs: 4_294_967_296,
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", timeoutMs: 4_294_967_296,
       clientFactory: { create: () => ({
         connect: async () => {},
         close: async () => {},
-        getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async (_plugin, _method, input) => {
           sentDeadline = (input as { deadlineMs: number }).deadlineMs;
           return handleRelayCarrierRequest(input, () => "ok");
@@ -81,7 +81,7 @@ describe("relay carrier", () => {
       operation: request.operation,
       mutating: request.mutating,
     }));
-    const carrier = createRelayCarrier({ daemonVersion: "0.18.2", clientFactory: fakeFactory((_, __, input) => receiver(input)) });
+    const carrier = createRelayCarrier({ daemonVersion: "0.19.1", clientFactory: fakeFactory((_, __, input) => receiver(input)) });
     await expect(carrier.call(peer, "echo", { value: "isolated" }, { deadlineAt: Date.now() + 1000, mutating: false }))
       .resolves.toEqual({ received: { value: "isolated" }, operation: "echo", mutating: false });
   });
@@ -136,19 +136,19 @@ describe("relay carrier", () => {
   it("fails closed on exact-version mismatch and binds the reply to requestId", async () => {
     const mismatch = createRelayCarrier({ clientSdkVersion: "0.9.1", clientFactory: fakeFactory(async () => undefined) });
     await expectCarrierError(mismatch.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "version-mismatch");
-    const wrongReply = createRelayCarrier({ daemonVersion: "0.18.2", clientFactory: fakeFactory(async () => ({
+    const wrongReply = createRelayCarrier({ daemonVersion: "0.19.1", clientFactory: fakeFactory(async () => ({
       status: "ok", protocolVersion: 1, requestId: randomUUID(), payload: "wrong",
     })) });
     await expectCarrierError(wrongReply.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "malformed");
   });
 
   it("fails closed when the local daemon version is unknown", () => {
-    expect(() => assertLocalRelayCarrierVersion({ clientSdkVersion: "0.18.2", daemonVersion: null }))
+    expect(() => assertLocalRelayCarrierVersion({ clientSdkVersion: "0.19.1", daemonVersion: null }))
       .toThrowError(expect.objectContaining({ code: "version-mismatch" }));
   });
 
   it("fails closed when the local client SDK version is unknown", () => {
-    expect(() => assertLocalRelayCarrierVersion({ clientSdkVersion: null, daemonVersion: "0.18.2" }))
+    expect(() => assertLocalRelayCarrierVersion({ clientSdkVersion: null, daemonVersion: "0.19.1" }))
       .toThrowError(expect.objectContaining({ code: "version-mismatch" }));
   });
 
@@ -156,14 +156,14 @@ describe("relay carrier", () => {
     const measuredDaemon = readLocalDaemonVersion();
     const measuredClient = readLocalClientSdkVersion();
     expect(measuredDaemon).toBeNull();
-    expect(measuredClient).toBe("0.18.2");
+    expect(measuredClient).toBe("0.19.1");
     expect(() => assertLocalRelayCarrierVersion({ clientSdkVersion: measuredClient, daemonVersion: "0.9.2" }))
       .toThrowError(expect.objectContaining({ code: "version-mismatch" }));
   });
 
   it("turns host SDK resolution failure into a typed carrier error", async () => {
     const unavailable = createRelayCarrier({
-      daemonVersion: "0.18.2",
+      daemonVersion: "0.19.1",
       clientFactory: { create: () => { throw new Error("Cannot find module @getpaseo/client/internal/daemon-client"); } },
       log: () => {},
     });
@@ -171,28 +171,28 @@ describe("relay carrier", () => {
   });
 
   it("fails closed when the peer daemon version does not match", async () => {
-    const peerMismatch = createRelayCarrier({ daemonVersion: "0.18.2", clientFactory: fakeFactory(async () => undefined, "0.18.1") });
+    const peerMismatch = createRelayCarrier({ daemonVersion: "0.19.1", clientFactory: fakeFactory(async () => undefined, "0.18.1") });
     await expectCarrierError(peerMismatch.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "version-mismatch");
   });
 
   it("fails closed when the peer daemon version is missing or garbage", async () => {
     for (const version of [null, "not-a-version"]) {
-      const unknownPeer = createRelayCarrier({ daemonVersion: "0.18.2", clientFactory: fakeFactory(async () => undefined, version) });
+      const unknownPeer = createRelayCarrier({ daemonVersion: "0.19.1", clientFactory: fakeFactory(async () => undefined, version) });
       await expectCarrierError(unknownPeer.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "version-mismatch");
     }
   });
 
   it("maps an actual dynamic host-SDK import failure to a typed carrier error", async () => {
-    const unavailable = createRelayCarrier({ clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {} });
+    const unavailable = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {} });
     await expectCarrierError(unavailable.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "unavailable");
   });
 
   it("uses one end-to-end budget for a slow read connect", async () => {
     const slow = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: { create: () => ({
         connect: () => new Promise<void>((resolve) => setTimeout(resolve, 40)),
-        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async () => "late",
       }) },
     });
@@ -201,10 +201,10 @@ describe("relay carrier", () => {
 
   it("uses one end-to-end budget for a slow mutating connect without claiming dispatch", async () => {
     const slow = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: { create: () => ({
         connect: () => new Promise<void>((resolve) => setTimeout(resolve, 40)),
-        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async () => "late",
       }) },
     });
@@ -213,10 +213,10 @@ describe("relay carrier", () => {
 
   it("does not reset the end-to-end budget between connect and reply", async () => {
     const slow = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", timeoutMs: 60, log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", timeoutMs: 60, log: () => {},
       clientFactory: { create: () => ({
         connect: () => new Promise<void>((resolve) => setTimeout(resolve, 40)),
-        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+        close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }),
         invokePluginRpc: async () => new Promise((resolve) => setTimeout(() => resolve({
           status: "ok", protocolVersion: 1, requestId: "00000000-0000-4000-8000-000000000000", payload: "late",
         }), 40)),
@@ -229,7 +229,7 @@ describe("relay carrier", () => {
     let dispatched = 0;
     const payload = { toJSON: () => { const end = Date.now() + 40; while (Date.now() < end) {} return "serialized"; } };
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: fakeFactory(async () => { dispatched += 1; return null; }),
     });
     await expectCarrierError(carrier.call(peer, "write", payload, { deadlineAt: Date.now() + 20, mutating: true }), "timeout");
@@ -249,7 +249,7 @@ describe("relay carrier", () => {
       controller.abort();
       let created = 0;
       const carrier = createRelayCarrier({
-        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
         clientFactory: { create: () => { created += 1; throw new Error("pre-aborted call created a client"); } },
       });
       await expect(carrier.call(peer, "write", null, { deadlineAt: Date.now() + 1000, mutating: true, signal: controller.signal }))
@@ -264,11 +264,11 @@ describe("relay carrier", () => {
       const connectStarted = new Promise<void>((resolve) => { connectEntered = resolve; });
       let dispatched = 0;
       const carrier = createRelayCarrier({
-        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
         clientFactory: { create: () => ({
           connect: async () => { connectEntered(); await new Promise<void>((resolve) => { releaseConnect = resolve; }); },
           close: async () => {},
-          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          getLastServerInfoMessage: () => ({ version: "0.19.1" }),
           invokePluginRpc: async () => { dispatched += 1; return null; },
         }) },
       });
@@ -288,11 +288,11 @@ describe("relay carrier", () => {
       let releaseReply!: () => void;
       const reply = new Promise<unknown>((resolve) => { releaseReply = () => resolve("late"); });
       const carrier = createRelayCarrier({
-        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
         clientFactory: { create: () => ({
           connect: async () => {},
           close: async () => {},
-          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          getLastServerInfoMessage: () => ({ version: "0.19.1" }),
           invokePluginRpc: async () => { dispatched += 1; dispatchStarted(); return reply; },
         }) },
       });
@@ -308,11 +308,11 @@ describe("relay carrier", () => {
       const controller = new AbortController();
       let dispatched = 0;
       const carrier = createRelayCarrier({
-        clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+        clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
         clientFactory: { create: () => ({
           connect: async () => {},
           close: async () => {},
-          getLastServerInfoMessage: () => ({ version: "0.18.2" }),
+          getLastServerInfoMessage: () => ({ version: "0.19.1" }),
           invokePluginRpc: async (_plugin, _method, input) => {
             dispatched += 1;
             const reply = replyFor(input) as { status: "ok"; protocolVersion: number; requestId: string; payload: unknown };
@@ -338,7 +338,7 @@ describe("relay carrier", () => {
   it("returns outcome-unknown for an oversized reply after a committed mutation", async () => {
     const requestId = randomUUID();
     const committed = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: fakeFactory(async () => ({ status: "ok", protocolVersion: 1, requestId, payload: "x".repeat(RELAY_CARRIER_MAX_RESPONSE_BYTES + 1) })),
     });
     await expect(committed.call(peer, "write", null, { requestId, deadlineAt: Date.now() + 1000, mutating: true }))
@@ -348,7 +348,7 @@ describe("relay carrier", () => {
   it("returns outcome-unknown for a wrong-ID reply after a committed mutation", async () => {
     const requestId = randomUUID();
     const committed = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: fakeFactory(async () => ({ status: "ok", protocolVersion: 1, requestId: randomUUID(), payload: "committed" })),
     });
     await expect(committed.call(peer, "write", null, { requestId, deadlineAt: Date.now() + 1000, mutating: true }))
@@ -358,7 +358,7 @@ describe("relay carrier", () => {
   it("returns outcome-unknown when a mutating handler throws version-mismatch after execution", async () => {
     const requestId = randomUUID();
     const committed = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: fakeFactory(async (_pluginId, _method, input) => handleRelayCarrierRequest(input, async () => {
         throw new RelayCarrierError("version-mismatch", "late version failure");
       })),
@@ -370,7 +370,7 @@ describe("relay carrier", () => {
   it("keeps a receiver-proven no-handler rejection definite before mutation execution", async () => {
     const requestId = randomUUID();
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
       clientFactory: fakeFactory(async (_pluginId, _method, input) => handleRelayCarrierRequest(input, undefined)),
     });
     await expect(carrier.call(peer, "write", null, { requestId, deadlineAt: Date.now() + 1000, mutating: true }))
@@ -386,14 +386,14 @@ describe("relay carrier", () => {
       constructor() { constructed += 1; }
       async connect() { connected += 1; }
       async close() { closed += 1; }
-      getLastServerInfoMessage() { return { version: "0.18.2" }; }
+      getLastServerInfoMessage() { return { version: "0.19.1" }; }
       async invokePluginRpc() { return null; }
     }
     const adapter = createHostDaemonClient({ url: peer.link } as never, () => new Promise((resolve) => {
       releaseImport = () => resolve({ DaemonClient: DeferredClient } as never);
     }));
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", clientFactory: { create: () => adapter }, log: () => {},
+      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", clientFactory: { create: () => adapter }, log: () => {},
     });
     const call = carrier.call(peer, "read", null, { deadlineAt: Date.now() + 10, mutating: false });
     await expectCarrierError(call, "timeout");
@@ -403,13 +403,13 @@ describe("relay carrier", () => {
   });
 
   it("walks past missing dist manifests to the real package root", () => {
-    const manifests = new Map([["/host/node_modules/@getpaseo/client/package.json", JSON.stringify({ name: "@getpaseo/client", version: "0.18.2" })]]);
+    const manifests = new Map([["/host/node_modules/@getpaseo/client/package.json", JSON.stringify({ name: "@getpaseo/client", version: "0.19.1" })]]);
     const discovered = readPackageVersionFromEntrypoint("/host/node_modules/@getpaseo/client/dist/daemon-client.js", "@getpaseo/client", 8, (path) => {
       const manifest = manifests.get(path);
       if (!manifest) throw new Error("ENOENT");
       return manifest;
     });
-    expect(discovered).toBe("0.18.2");
+    expect(discovered).toBe("0.19.1");
   });
 
   it("keeps the test trigger fixed to echo/read and rejects caller-chosen mutation", () => {
@@ -430,7 +430,7 @@ describe("relay carrier", () => {
     expect(JSON.stringify(handlerReply)).not.toContain(peer.password);
 
     const logs: string[] = [];
-    const transport = createRelayCarrier({ clientSdkVersion: "0.18.2", daemonVersion: "0.18.2", log: (message) => logs.push(message), clientFactory: {
+    const transport = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: (message) => logs.push(message), clientFactory: {
       create: () => ({
         connect: async () => { throw new Error(`transport payload=${canary} url=${peer.link} password=${peer.password}`); },
         close: async () => {}, getLastServerInfoMessage: () => null, invokePluginRpc: async () => null,
@@ -463,7 +463,7 @@ describe("relay carrier", () => {
     vi.useFakeTimers();
     let calls = 0;
     try {
-      const neverReplies = createRelayCarrier({ daemonVersion: "0.18.2", timeoutMs: 5, clientFactory: fakeFactory(async () => { calls += 1; return new Promise(() => {}); }) });
+      const neverReplies = createRelayCarrier({ daemonVersion: "0.19.1", timeoutMs: 5, clientFactory: fakeFactory(async () => { calls += 1; return new Promise(() => {}); }) });
       const read = neverReplies.call(peer, "read", null, { deadlineAt: Date.now() + 1000, mutating: false });
       const readExpectation = expectCarrierError(read, "timeout");
       await vi.advanceTimersByTimeAsync(5);
