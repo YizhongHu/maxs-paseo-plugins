@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-daemon",
-  "version": "0.11.0",
+  "version": "0.11.0-relay.1",
   "description": "Let Paseo agents on different daemons list, message, start and archive each other.",
   "license": "MIT",
   "repository": {
