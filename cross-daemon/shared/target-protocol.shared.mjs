@@ -27,6 +27,22 @@ function parseSseEvent(frame) {
   try { return JSON.parse(data); } catch { return undefined; }
 }
 
+// Some MCP servers answer the notifications/initialized POST with HTTP 202 and a body such as
+// `null` (for example Express `res.status(202).json(null)`). Accept only an empty body, a body of
+// JSON whitespace, or a body that is exactly the JSON value null; reject everything else.
+const JSON_WHITESPACE_ONLY = /^[ \t\n\r]*$/;
+
+function isAcceptedInitializedBody(bytes) {
+  if (bytes.byteLength === 0) return true;
+  let text;
+  // fatal rejects malformed UTF-8; ignoreBOM keeps a leading U+FEFF so it is rejected below rather
+  // than silently stripped.
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return false; }
+  if (text.charCodeAt(0) === 0xfeff) return false;
+  if (JSON_WHITESPACE_ONLY.test(text)) return true;
+  try { return JSON.parse(text) === null; } catch { return false; }
+}
+
 async function defaultReadChunk(reader, signal, deadlineAt) {
   if (signal?.aborted || (deadlineAt !== undefined && deadlineAt <= Date.now())) throw new Error("target request aborted");
   let timer;
@@ -50,9 +66,11 @@ export async function readMcpReply(response, { contentType, expectedId, method, 
   if (response.status === 202 && method === "notifications/initialized") {
     if (!response.body) {
       const raw = await response.arrayBuffer();
-      if (raw.byteLength > maxBytes || raw.byteLength !== 0) failInvalid();
+      if (raw.byteLength > maxBytes) failOversize();
+      if (!isAcceptedInitializedBody(new Uint8Array(raw))) failInvalid();
     } else {
       const reader = response.body.getReader();
+      const chunks = [];
       let totalBytes = 0;
       let done = false;
       try {
@@ -60,11 +78,16 @@ export async function readMcpReply(response, { contentType, expectedId, method, 
           const next = await readChunk(reader, signal, deadlineAt);
           if (next.done) { done = true; break; }
           totalBytes += next.value.byteLength;
-          if (totalBytes > maxBytes || totalBytes !== 0) failInvalid();
+          if (totalBytes > maxBytes) failOversize();
+          chunks.push(next.value);
         }
       } finally {
         if (!done) await reader.cancel().catch(() => {});
       }
+      const bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      if (!isAcceptedInitializedBody(bytes)) failInvalid();
     }
     return { kind: "empty" };
   }

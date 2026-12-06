@@ -298,7 +298,9 @@ carry only the stable target name, operation and bounded arguments. The executor
 manifest is reported as `manifest-drift` and must be rediscovered before calling.
 
 The target client speaks Streamable HTTP: it sends `initialize`, negotiates the supported
-`2025-06-18` protocol version, then sends `notifications/initialized`. It carries an optional
+`2025-06-18` protocol version, then sends `notifications/initialized`. The HTTP 202 reply to that
+notification may have an empty body, a body of JSON whitespace, or the JSON value `null`; any other
+body is rejected. It carries an optional
 `Mcp-Session-Id`, sends the negotiated `MCP-Protocol-Version` and required JSON/SSE `Accept`
 headers, validates JSON-RPC IDs/envelopes/statuses, and frames both JSON and SSE replies. A 404
 session expiry reinitializes reads through one serialized, generation-bound session state machine;
