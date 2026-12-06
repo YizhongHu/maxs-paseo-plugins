@@ -4,11 +4,12 @@ import { createServer as createNetServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { loadavg } from "node:os";
 import { promisify } from "node:util";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -231,9 +232,64 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), delayNextToolsList: (delayMs) => { nextToolsListDelayMs = delayMs; }, close };
 }
 
+async function git(args: string[], cwd: string): Promise<string> {
+  return (await execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
+}
+
+function findNodeModules(directory: string): string[] {
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    if (!entry.isDirectory()) return [];
+    const path = join(directory, entry.name);
+    return entry.name === "node_modules" ? [path] : findNodeModules(path);
+  });
+}
+
+function findFile(directory: string, name: string): string[] {
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return findFile(path, name);
+    return entry.name === name ? [path] : [];
+  });
+}
+
+// Each test daemon installs the committed plugin the way a user does from Git: Paseo clones the
+// repository and compiles the plugin folder, which has no node_modules. CROSS_DAEMON_INSTALL_REF
+// selects another commit; the default is HEAD, and uncommitted plugin changes fail the run so it
+// never tests code other than what it reports.
+const pluginFolder = resolve(import.meta.dirname, "..");
+let installSourcePromise: Promise<{ url: string; ref: string }> | undefined;
+let installClone: string | undefined;
+function cleanGitInstallSource(): Promise<{ url: string; ref: string }> {
+  installSourcePromise ??= (async () => {
+    const changes = await git(["status", "--porcelain", "--untracked-files=all", "--", "."], pluginFolder);
+    if (changes !== "") throw new Error(`cross-daemon has uncommitted changes; commit them before the real-daemon run:\n${changes}`);
+    const repository = await git(["rev-parse", "--show-toplevel"], pluginFolder);
+    const ref = await git(["rev-parse", "--verify", `${process.env.CROSS_DAEMON_INSTALL_REF || "HEAD"}^{commit}`], pluginFolder);
+    installClone = await mkdtemp("/tmp/cd-clone-");
+    await git(["clone", "--quiet", "--no-local", repository, installClone], pluginFolder);
+    await git(["checkout", "--quiet", "--detach", ref], installClone);
+    const nodeModules = findNodeModules(installClone);
+    if (nodeModules.length > 0) throw new Error(`clean clone contains node_modules: ${nodeModules.join(", ")}`);
+    console.log(`REAL_DAEMON_INSTALL_SOURCE ref=${ref} node_modules=0`);
+    return { url: pathToFileURL(installClone).href, ref };
+  })();
+  return installSourcePromise;
+}
+
+function removeInstallClone(): void {
+  if (installClone) rmSync(installClone, { recursive: true, force: true });
+  installClone = undefined;
+  installSourcePromise = undefined;
+}
+
 async function installCrossDaemon(home: string): Promise<void> {
-  const source = resolve(import.meta.dirname, "..");
-  await paseoWithoutOutput(["plugin", "install", source, "--home", home, "--json"]);
+  const source = await cleanGitInstallSource();
+  await paseoWithoutOutput(["plugin", "add", source.url, "--ref", source.ref, "--path", "cross-daemon", "--home", home, "--json"]);
+  const installed = resolve(home, "plugins", "cross-daemon");
+  expect(findFile(installed, "paseo-plugin.json").length).toBeGreaterThan(0);
+  expect(findNodeModules(installed)).toEqual([]);
   await waitFor(
     async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", home, "--json"])) as Array<{ status?: string }>,
     (plugins) => plugins[0]?.status === "running",
@@ -431,6 +487,7 @@ async function cleanupIsolatedResources(): Promise<void> {
 function emergencyStopChildren(exitCode: number): void {
   for (const child of daemons.splice(0)) child.kill("SIGKILL");
   for (const target of targetServers.splice(0)) void target.close().catch(() => {});
+  removeInstallClone();
   process.exit(exitCode);
 }
 
@@ -438,7 +495,10 @@ process.once("SIGTERM", () => emergencyStopChildren(143));
 process.once("SIGINT", () => emergencyStopChildren(130));
 
 afterEach(cleanupIsolatedResources);
-afterAll(cleanupIsolatedResources);
+afterAll(async () => {
+  await cleanupIsolatedResources();
+  removeInstallClone();
+});
 
 describe("real isolated-daemon relay carrier", () => {
   it.skipIf(!enabled)("round-trips A -> paired B -> A through DaemonClient.invokePluginRpc", async () => {

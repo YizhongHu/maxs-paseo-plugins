@@ -2,10 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { DaemonClientConfig } from "@getpaseo/client/internal/daemon-client";
-import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
-import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
-import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { buildHostRelayWebSocketUrl, importHostPackage, parseHostConnectionOffer, resolveHostPackage } from "./host-runtime.server";
 import {
   RELAY_CARRIER_CLIENT_VERSION,
   RELAY_CARRIER_DAEMON_VERSION,
@@ -52,41 +49,60 @@ export interface RelayCarrierClient {
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
 }
 
+// The host's @getpaseo/client is loaded at runtime (see host-runtime.server.ts), so these are the
+// structural subsets of its WebSocketFactory and DaemonClientConfig that cross-daemon passes in.
+interface WebSocketLike {
+  readyState: number;
+  send(data: string | Uint8Array | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type WebSocketFactory = (url: string, options?: { headers?: Record<string, string>; protocols?: string[] }) => WebSocketLike;
+
+export interface DaemonClientConfig {
+  url: string;
+  clientId: string;
+  clientType?: "mobile" | "browser" | "cli" | "mcp" | "hub";
+  password?: string;
+  connectTimeoutMs?: number;
+  e2ee?: { enabled?: boolean; daemonPublicKeyB64?: string };
+  reconnect?: { enabled?: boolean };
+  webSocketFactory?: WebSocketFactory;
+}
+
 export interface RelayCarrierClientFactory {
   create(config: DaemonClientConfig): RelayCarrierClient;
 }
 
-const runtimeRequire = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
-const sourceRequire = createRequire(join(process.cwd(), "package.json"));
-function resolveHostPackage(specifier: string): string {
-  try {
-    return runtimeRequire.resolve(specifier);
-  } catch {
-    return sourceRequire.resolve(specifier);
-  }
-}
-
-type NodeWebSocket = new (url: string, protocols?: string | string[], options?: { headers?: Record<string, string> }) => ReturnType<WebSocketFactory>;
+type NodeWebSocket = new (url: string, protocols?: string | string[], options?: { headers?: Record<string, string> }) => WebSocketLike;
 const nodeWebSocketFactory: WebSocketFactory = (url, options) => {
   const clientRequire = createRequire(resolveHostPackage("@getpaseo/client/internal/daemon-client"));
   const WebSocket = clientRequire("ws") as NodeWebSocket;
   return new WebSocket(url, options?.protocols, { headers: options?.headers });
 };
 
-type DaemonClientModule = typeof import("@getpaseo/client/internal/daemon-client");
+interface DaemonClientModule {
+  DaemonClient: new (config: DaemonClientConfig) => RelayCarrierClient;
+}
 type DaemonClientLoader = () => Promise<DaemonClientModule>;
 
-const loadDaemonClient: DaemonClientLoader = () => import("@getpaseo/client/internal/daemon-client");
+const loadDaemonClient: DaemonClientLoader = async () => {
+  const module = await importHostPackage("@getpaseo/client/internal/daemon-client", "DaemonClient");
+  return module as unknown as DaemonClientModule;
+};
 
-export function createHostDaemonClient(config: DaemonClientConfig, load: DaemonClientLoader = loadDaemonClient): RelayCarrierClient {
+type DaemonClientConfigSource = DaemonClientConfig | (() => Promise<DaemonClientConfig>);
+
+export function createHostDaemonClient(config: DaemonClientConfigSource, load: DaemonClientLoader = loadDaemonClient): RelayCarrierClient {
   let client: RelayCarrierClient | undefined;
   let closeRequested = false;
   return {
     async connect() {
-      // This is deliberately the only runtime adapter import. A missing host SDK must
-      // fail this carrier call, not prevent the rest of cross-daemon from loading.
+      // The host SDK is loaded here, per call. A missing host SDK must fail this
+      // carrier call, not prevent the rest of cross-daemon from loading.
+      const resolved = typeof config === "function" ? await config() : config;
       const { DaemonClient } = await load();
-      const created = new DaemonClient({ ...config, webSocketFactory: nodeWebSocketFactory });
+      const created = new DaemonClient({ ...resolved, webSocketFactory: nodeWebSocketFactory });
       client = created;
       if (closeRequested) {
         await created.close();
@@ -112,12 +128,12 @@ export function createHostDaemonClient(config: DaemonClientConfig, load: DaemonC
 // Test and local host integrations that already hold a pairing offer may use the same direct
 // DaemonClient path as the host, without wrapping the call in the target relay carrier.
 export function createPeerDaemonClient(peer: Peer): RelayCarrierClient {
-  return createHostDaemonClient({
-    ...peerConnectionConfig(peer),
+  return createHostDaemonClient(async () => ({
+    ...(await peerConnectionConfig(peer)),
     clientId: `cross-daemon-direct-${randomUUID()}`,
     clientType: "cli",
     reconnect: { enabled: false },
-  });
+  }));
 }
 
 const defaultClientFactory: RelayCarrierClientFactory = {
@@ -367,10 +383,12 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       };
       try {
         ensureNotAborted(false);
+        const connection = await peerConnectionConfig(peer);
+        ensureNotAborted(false);
         const setupBudget = remaining();
         if (setupBudget <= 0) throw expiredError();
         client = clientFactory.create({
-          ...peerConnectionConfig(peer),
+          ...connection,
           clientId: `cross-daemon-carrier-${randomUUID()}`,
           clientType: "cli",
           password: peer.password,
@@ -443,11 +461,11 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
   };
 }
 
-function peerConnectionConfig(peer: Peer): Pick<DaemonClientConfig, "url" | "e2ee"> {
-  const offer = parseConnectionOfferFromUrl(peer.link);
+async function peerConnectionConfig(peer: Peer): Promise<Pick<DaemonClientConfig, "url" | "e2ee">> {
+  const offer = await parseHostConnectionOffer(peer.link);
   if (!offer) return { url: peer.link };
   return {
-    url: buildRelayWebSocketUrl({
+    url: await buildHostRelayWebSocketUrl({
       endpoint: offer.relay.endpoint,
       useTls: offer.relay.useTls !== false,
       serverId: offer.serverId,
