@@ -1,6 +1,5 @@
 import { join } from "node:path";
 import type { PluginBeforeRequests, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import {
   crossDaemonSettings,
   describeDaemon,
@@ -28,6 +27,7 @@ import { isSwitchedOn, peersToStore, switchedOnSettings } from "./switch-policy.
 import { installTargetProxy, installToolProxy, isToolProxyReady } from "./tool-proxy.server";
 import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
+import { parseHostConnectionOffer } from "./host-runtime.server";
 import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
 import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
@@ -416,7 +416,7 @@ export function registerCrossDaemon(
 
   if (process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1") {
     server.handle(relayCarrierTestTrigger, async ({ peer, payload }) => {
-      const offer = parseConnectionOfferFromUrl(peer.link);
+      const offer = await parseHostConnectionOffer(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
       if (testPeer && (testPeer.serverId !== peer.serverId || testPeer.link !== peer.link || testPeer.password !== peer.password)) {
         throw new RelayCarrierError("unavailable", "test peer is not the configured paired peer");
@@ -428,13 +428,13 @@ export function registerCrossDaemon(
 
   if (process.env.PASEO_CROSS_DAEMON_TEST_TARGETS === "1") {
     server.handle(relayCarrierTestTargetTrigger, async ({ peer, request }) => {
-      const offer = parseConnectionOfferFromUrl(peer.link);
+      const offer = await parseHostConnectionOffer(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
       if (request.kind === "tools/list") return createRemoteTargetClient(createRelayCarrier()).listTools(peer, request.request.target, request.request.expectedManifest);
       return createRemoteTargetClient(createRelayCarrier()).callTool(peer, request.request.target, request.request.name, request.request.arguments, request.request.expectedManifest);
     });
     server.handle(relayCarrierTestPolicyTrigger, async ({ peer, action }) => {
-      const offer = parseConnectionOfferFromUrl(peer.link);
+      const offer = await parseHostConnectionOffer(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
       const client = createPeerDaemonClient(peer);
       await client.connect();

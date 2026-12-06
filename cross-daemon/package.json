@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-daemon",
-  "version": "0.11.0-relay.2",
+  "version": "0.11.0-relay.3",
   "description": "Let Paseo agents on different daemons list, message, start and archive each other.",
   "license": "MIT",
   "repository": {
@@ -42,9 +42,11 @@
     "@tanstack/react-query": "^5.103.2",
     "@types/node": "^20.9.0",
     "@types/react": "^19.3.0",
+    "esbuild": "0.25.12",
     "react": "^19.3.0",
     "react-native": "^0.84.1",
     "typescript": "^7.0.2",
+    "typescript5": "npm:typescript@5.9.3",
     "vitest": "^3.2.7",
     "zod": "^4.6.2"
   }

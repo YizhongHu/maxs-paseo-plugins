@@ -1,8 +1,8 @@
 import { createRequire } from "node:module";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { importFromDaemon } from "./host-runtime.server";
 import type { PaseoCliCommand } from "./paseo-cli.server";
 import type { Peer } from "../shared/cross-daemon.shared";
 
@@ -12,21 +12,8 @@ export interface PaseoDaemon {
   readOwnIdentity(): Promise<{ name: string; serverId: string; version?: string }>;
 }
 
-type DaemonFunction = (...args: unknown[]) => unknown;
-
-function hasFunctions<Name extends string>(value: unknown, ...names: Name[]): value is Record<Name, DaemonFunction> {
-  return typeof value === "object" && value !== null && names.every((name) => typeof Reflect.get(value, name) === "function");
-}
-
-// Paseo starts the plugin process from a script inside @getpaseo/server, so the running daemon's own
-// packages resolve from there. The plugin API offers no pairing link, and the CLI is not always on PATH.
-async function importFromDaemon<Name extends string>(specifier: string, ...names: Name[]) {
-  const daemonRequire = createRequire(process.argv[1] || join(process.cwd(), "package.json"));
-  const exports: unknown = await import(pathToFileURL(daemonRequire.resolve(specifier)).href);
-  if (!hasFunctions(exports, ...names)) throw new Error(`${specifier} lacks ${names.join(", ")}`);
-  return exports;
-}
-
+// The plugin API offers no pairing link, and the CLI is not always on PATH, so these come from the
+// running daemon's own packages (see host-runtime.server.ts).
 export async function loadPaseoDaemon(): Promise<PaseoDaemon> {
   const [control, configuration, pairing, offers] = await Promise.all([
     importFromDaemon("@getpaseo/server/daemon-control", "resolvePaseoHome"),

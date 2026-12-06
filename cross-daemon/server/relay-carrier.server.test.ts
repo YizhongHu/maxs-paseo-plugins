@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createRelayCarrier,
   createHostDaemonClient,
@@ -13,11 +16,23 @@ import {
   type RelayCarrierClient,
   type RelayCarrierClientFactory,
 } from "./relay-carrier.server";
+import { importHostPackage } from "./host-runtime.server";
 import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
 
-vi.mock("@getpaseo/client/internal/daemon-client", () => {
-  throw Object.assign(new Error("Cannot find module '@getpaseo/client/internal/daemon-client'"), { code: "MODULE_NOT_FOUND" });
-});
+// Run with neither the daemon (process.argv[1]) nor the working directory able to resolve the host SDK.
+async function withoutHostSdk(run: () => Promise<void>): Promise<void> {
+  const empty = mkdtempSync(join(tmpdir(), "cd-no-host-sdk-"));
+  const argv1 = process.argv[1];
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(empty);
+  process.argv[1] = join(empty, "plugin-process.js");
+  try {
+    await run();
+  } finally {
+    process.argv[1] = argv1;
+    cwd.mockRestore();
+    rmSync(empty, { recursive: true, force: true });
+  }
+}
 
 const peer = {
   serverId: "peer-1",
@@ -183,8 +198,18 @@ describe("relay carrier", () => {
   });
 
   it("maps an actual dynamic host-SDK import failure to a typed carrier error", async () => {
-    const unavailable = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {} });
-    await expectCarrierError(unavailable.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "unavailable");
+    await withoutHostSdk(async () => {
+      await expect(importHostPackage("@getpaseo/client/internal/daemon-client", "DaemonClient")).rejects.toMatchObject({ code: "MODULE_NOT_FOUND" });
+      await expect(createHostDaemonClient({ url: peer.link, clientId: "no-host-sdk" }).connect()).rejects.toMatchObject({ code: "MODULE_NOT_FOUND" });
+      const unavailable = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {} });
+      await expectCarrierError(unavailable.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "unavailable");
+    });
+  });
+
+  it("loads the host SDK from the running daemon at call time", async () => {
+    const client = await importHostPackage("@getpaseo/client/internal/daemon-client", "DaemonClient");
+    expect(typeof client.DaemonClient).toBe("function");
+    await expect(importHostPackage("@getpaseo/protocol/connection-offer", "notAnExport")).rejects.toThrow("lacks notAnExport");
   });
 
   it("uses one end-to-end budget for a slow read connect", async () => {

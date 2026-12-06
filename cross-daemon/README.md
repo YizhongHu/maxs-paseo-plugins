@@ -83,8 +83,14 @@ so a per-peer allowlist cannot be enforced at the receiver; callers must retain 
 cross-daemon access policy as their local gate.
 
 The interim carrier is pinned to `@getpaseo/client` **0.19.1** and Paseo daemon/app **0.19.1**.
-The runtime SDK is resolved from the host daemon's packages using the same resolution as
-`importFromDaemon`; the real-daemon run loaded it from the host's Paseo 0.19.1 package. Both the
+Paseo compiles a plugin from its installed folder, and a Git install has no `node_modules` there,
+so the plugin never imports `@getpaseo/client` or a runtime `@getpaseo/protocol` module by name.
+`server/host-runtime.server.ts` loads `DaemonClient`, `parseConnectionOfferFromUrl` and
+`buildRelayWebSocketUrl` at call time from the running daemon's own packages (resolved from the
+plugin process's `process.argv[1]`, falling back to the working directory's `node_modules`, as
+under Vitest), and `relay-carrier.server.ts` declares local structural types for the client
+configuration it passes. A host without these packages fails only the carrier call, not plugin
+startup. Both the
 local SDK package and the peer daemon are checked before a call; unknown or mismatched versions log and
 fail with a typed `version-mismatch` error. The exact pin is recorded in `package-lock.json`,
 with npm integrity `sha512-9ORYPhhG/21dEPnevEN40QPrGx8+cFB2pKhYrNSL39kO7TbWEhLAHlu+eLEzfwdzedPCAGHP3UcmoQRyzscSQw==`,
@@ -93,10 +99,12 @@ and the published typing evidence is
 `dec10cb1f6f9990883298aec8146d1054fbd748e1ab68321acef4ae383055896`, which declares
 `invokePluginRpc(pluginId, method, input): Promise<unknown>`.
 
-The plugin's `@getpaseo/plugin` and `@getpaseo/protocol` devDependencies remain at 0.9.2 because
-the carrier's only runtime dependency is the host daemon's 0.19.1 client adapter; the 0.9.2
-packages provide the existing plugin/protocol typings and are not used to resolve the host client.
-No existing test or typing relies on mixing those packages with the carrier's client pin.
+The `@getpaseo/client` and `@getpaseo/protocol` devDependencies serve only the tests and the
+local-checkout fallback; the plugin bundle contains neither. `@getpaseo/plugin` and
+`@getpaseo/protocol` remain at 0.9.2. The `esbuild` (0.25.12) and `typescript5` (TypeScript 5.9.3)
+devDependencies match the Paseo 0.19.1 compiler: `server/plugin-compile.test.ts` checks every
+non-test source against the imports that compiler accepts without a local install, and bundles a
+copy of the plugin with no reachable `node_modules`.
 
 Each request carries protocol version, UUID request ID, operation, a relative deadline budget,
 mutating flag and payload. Requests remain capped at 256 KiB. The carrier response envelope allows
@@ -116,8 +124,10 @@ The real-daemon acceptance check is opt-in so the default suite never starts dae
 npm run test:real-daemon
 ```
 
-It creates two temporary homes, configures ports 17691 and 17692, installs this local source into
-those homes (never a shared plugin directory), enables two test-only hooks, and pairs the homes through
+It creates two temporary homes, configures ports 17691 and 17692, makes a clean Git clone of the
+committed plugin (no `node_modules`), installs it into those homes with
+`paseo plugin add file://<clone> --ref <commit> --path cross-daemon` (never a shared plugin
+directory), enables two test-only hooks, and pairs the homes through
 their relay offers. The test client invokes A's installed trigger RPC; A's plugin discovers its
 own host version and calls B through the carrier, B's echo returns B's server ID, and the test
 then repeats from B to A. This is the daemon-plugin A→B→A path, with the test client only invoking
