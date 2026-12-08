@@ -905,12 +905,15 @@ describe("real isolated-daemon antigravity injection", () => {
     expect(accountGrants).toContainEqual(expect.objectContaining({ server: serverName, tool: "echo" }));
     expect(accountGrants).toContainEqual(expect.objectContaining({ server: "cross-daemon", tool: "list_daemons" }));
 
+    // The grant names a server the caller supplies itself, so the request passes Paseo's check that
+    // every grant has its server, with or without plugin injection, and reaches the tool-policy check.
     const refused = await createRealAgent(pair.a, pair.homeA, {
       provider: "antigravity", modeId: "full-access", model: antigravityModel,
-      toolPolicy: { preapproved: [{ kind: "mcp", server: serverName, tool: "echo" }] },
+      mcpServers: { "caller-own": { type: "stdio", command: process.execPath, args: ["--version"] } },
+      toolPolicy: { preapproved: [{ kind: "mcp", server: "caller-own", tool: "noop" }] },
     }).then(() => "created", (error: unknown) => String(error));
     console.log(`REAL_ANTIGRAVITY_TOOL_POLICY_SUMMARY outcome=${JSON.stringify(refused.slice(0, 300))}`);
-    // ToolPolicyUnsupportedError: the runtime refuses any tool policy for antigravity.
+    // ToolPolicyUnsupportedError: the runtime refuses any tool policy for antigravity, so the plugin must not add one.
     expect(refused).toContain("cannot preapprove exact MCP tools: its connection does not offer permission.tool_policy");
 
     await setRelayEnabled(pair.a, false);
