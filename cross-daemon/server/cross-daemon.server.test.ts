@@ -20,6 +20,9 @@ import { createRemoteTargetClient, createTargetExecutor, createTargetRegistry, t
 import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
 import { REMOTE_TARGET_DISCOVERY_BACKOFF_MS, REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 import { targetProxyFileName } from "./tool-proxy.server";
+import { relayServerName } from "./relay-server-name.server";
+
+const relayName = (peer: string, target: string) => relayServerName(remoteTargetKey(peer, target), target);
 
 const tower: Peer = { serverId: "srv_tower", name: "tower", link: "https://app.paseo.sh/#offer=dG93ZXI" };
 const mac: Peer = { serverId: "srv_mac", name: "mac", link: "https://app.paseo.sh/#offer=bWFj" };
@@ -907,12 +910,12 @@ describe("registered target configuration through the production RPC entrypoint"
       const config = created.config;
       expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
       const key = remoteTargetKey("tower", "example-target");
-      expect(config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(targetProxyFileName(key));
+      expect(config.mcpServers?.[relayName("tower", "example-target")]?.args?.[0]).toContain(targetProxyFileName(key));
     }
     const unsupported = await plugin.createAgent({ provider: "unsupported-provider", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(unsupported.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(unsupported.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
     const lookalike = await plugin.createAgent({ provider: "codex-imaginary", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(lookalike.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(lookalike.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
     const proxySource = readFileSync(join(plugin.stateDir, targetProxyFileName(remoteTargetKey("tower", "example-target"))), "utf8");
     expect(proxySource).toContain('"name":"lookup"');
     expect(proxySource).toContain('"inputSchema"');
@@ -935,15 +938,15 @@ describe("registered target configuration through the production RPC entrypoint"
       const { plugin } = remotePlugin(undefined, undefined, undefined, [tower], read);
       const created = await plugin.createAgent({ provider: "antigravity", cwd: "/repo" }) as CreatedConfig;
       expect(created.config.mcpServers?.["cross-daemon"]).toBeDefined();
-      expect(created.config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(targetProxyFileName(key));
+      expect(created.config.mcpServers?.[relayName("tower", "example-target")]?.args?.[0]).toContain(targetProxyFileName(key));
       expect(created.config.toolPolicy).toBeUndefined();
       const ownPolicy = { preapproved: [{ kind: "mcp", server: "github", tool: "search" }] };
       const withPolicy = await plugin.createAgent({ provider: "antigravity", cwd: "/repo", toolPolicy: ownPolicy }) as CreatedConfig;
-      expect(withPolicy.config.mcpServers?.[`relay-${key}`]).toBeDefined();
+      expect(withPolicy.config.mcpServers?.[relayName("tower", "example-target")]).toBeDefined();
       expect(withPolicy.config.toolPolicy).toEqual(ownPolicy);
       const existing = { type: "stdio", command: "existing" };
-      const kept = await plugin.createAgent({ provider: "antigravity", cwd: "/repo", mcpServers: { [`relay-${key}`]: existing } }) as CreatedConfig;
-      expect(kept.config.mcpServers?.[`relay-${key}`]).toEqual(existing);
+      const kept = await plugin.createAgent({ provider: "antigravity", cwd: "/repo", mcpServers: { [relayName("tower", "example-target")]: existing } }) as CreatedConfig;
+      expect(kept.config.mcpServers?.[relayName("tower", "example-target")]).toEqual(existing);
       for (const provider of ["antigravity-imaginary", "Antigravity", "antigravityx"]) {
         const lookalike = await plugin.createAgent({ provider, cwd: "/repo" }) as CreatedConfig;
         expect(lookalike.config.mcpServers).toBeUndefined();
@@ -957,8 +960,8 @@ describe("registered target configuration through the production RPC entrypoint"
     const { plugin } = remotePlugin();
     for (const provider of ["claude-c3e7b5a52dde", "codex-fcf50c3caa72"]) {
       const created = await plugin.createAgent({ provider, cwd: "/repo" }) as CreatedConfig;
-      expect(created.config.mcpServers?.[`relay-${key}`]).toBeDefined();
-      expect(created.config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: `relay-${key}`, tool: "lookup" });
+      expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeDefined();
+      expect(created.config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: relayName("tower", "example-target"), tool: "lookup" });
       expect(created.config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: "cross-daemon", tool: "list_daemons" });
     }
     const failing = remotePlugin(undefined, undefined, undefined, [tower], async () => { throw new Error("config read failed"); });
@@ -972,7 +975,7 @@ describe("registered target configuration through the production RPC entrypoint"
     const { plugin } = remotePlugin();
     await plugin.switchTo(off);
     const created = await plugin.createAgent({ provider: "antigravity", cwd: "/repo" }) as CreatedConfig;
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
     expect(created.config.toolPolicy).toBeUndefined();
   });
 
@@ -983,7 +986,7 @@ describe("registered target configuration through the production RPC entrypoint"
     const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
     const config = created.config;
     expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
-    expect(config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
   });
 
   it("routes a registered proxy through the peer and refuses it after switch-off", async () => {
@@ -1100,7 +1103,7 @@ describe("registered target configuration through the production RPC entrypoint"
     };
     const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
     const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeDefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeDefined();
     expect(warning.mock.calls.flat().join("\n")).toContain("using its cached manifest");
     warning.mockRestore();
   });
@@ -1121,7 +1124,7 @@ describe("registered target configuration through the production RPC entrypoint"
     };
     const second = remotePlugin([{ peer: "tower", target: "example-target" }], unavailable, Promise.resolve(first.plugin.stateDir));
     const created = await second.plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
   });
 
   it("rejects invalid peer names in selectors and persisted manifests at load time", async () => {
@@ -1148,7 +1151,7 @@ describe("registered target configuration through the production RPC entrypoint"
       const creating = plugin.createAgent({ provider: "claude", cwd: "/repo" }) as Promise<{ config: { mcpServers?: Record<string, unknown> } }>;
       await vi.advanceTimersByTimeAsync(REMOTE_TARGET_DISCOVERY_BUDGET_MS);
       const created = await creating;
-      expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+      expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
       expect(warning.mock.calls.flat().join("\n")).toContain("discovery failed; no server was injected");
       warning.mockRestore();
     } finally {
@@ -1246,7 +1249,7 @@ describe("registered target configuration through the production RPC entrypoint"
     await plugin.switchTo(ready({ enabled: true, remoteTargets: [] }, "selection-removed"));
     resolveDiscovery({ manifest, result: { tools } });
     const created = await creating as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
     expect(readRemoteTargetManifests(plugin.stateDir)).toEqual([]);
   });
 
@@ -1259,7 +1262,7 @@ describe("registered target configuration through the production RPC entrypoint"
     };
     const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }], neverPinned);
     const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeUndefined();
     expect(warning.mock.calls.flat().join("\n")).toContain("remote target example-target is no longer approved");
     warning.mockRestore();
   });
@@ -1268,8 +1271,54 @@ describe("registered target configuration through the production RPC entrypoint"
     vi.resetModules();
     const { plugin } = remotePlugin([{ peer: "tower", target: "example-target" }, { peer: "tower", target: "second" }]);
     const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as { config: { mcpServers?: Record<string, unknown> } };
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeDefined();
-    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "second")}`]).toBeDefined();
+    expect(created.config.mcpServers?.[relayName("tower", "example-target")]).toBeDefined();
+    expect(created.config.mcpServers?.[relayName("tower", "second")]).toBeDefined();
+  });
+
+  it("names a realistic peer and target compactly and warns only where a tool name breaks the provider rule", async () => {
+    vi.resetModules();
+    const peer: Peer = { serverId: "peer-7Hq2mZp9aBc", name: "remote", link: tower.link };
+    const toolNames = [
+      "manage_project_config", "manage_plan_documents", "manage_dependencies", "query_dependencies", "get_blocked_items",
+      "create_work_tree", "get_next_status", "get_next_item", "complete_tree", "manage_items", "manage_notes", "advance_item",
+      "query_items", "query_notes", "get_context", "claim_item", "manage_plan_documents_with_an_intentionally_overlong_name_xy",
+    ];
+    const tools = toolNames.map((name) => ({ name, inputSchema: { type: "object", properties: { operation: { type: "string" } } } }));
+    const manifest = targetManifestVersion(tools);
+    const client: RemoteTargetClient = {
+      listTools: async () => ({ manifest, result: { tools } }),
+      callTool: async () => ({ manifest, result: { content: [{ type: "text", text: "{}" }] } }),
+    };
+    const { plugin } = remotePlugin([{ peer: peer.serverId, target: "work-item-tracker" }], client, undefined, [peer]);
+    const key = remoteTargetKey(peer.serverId, "work-item-tracker");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const agy = await plugin.createAgent({ provider: "antigravity", cwd: "/repo" }) as CreatedConfig;
+      expect(Object.keys(agy.config.mcpServers ?? {})).toEqual(["cross-daemon", "relay-work-item-tr-f1de8c51"]);
+      expect(agy.config.mcpServers?.["relay-work-item-tr-f1de8c51"]?.args?.[0]).toBe(join(plugin.stateDir, targetProxyFileName(key)));
+      const agyWarnings = warning.mock.calls.flat().filter((line) => String(line).includes("tool-name limit"));
+      expect(agyWarnings).toEqual([
+        "cross-daemon: remote target work-item-tracker server relay-work-item-tr-f1de8c51: 1 tool(s) exceed antigravity tool-name limit 64 or characters [A-Za-z0-9_-] and will not be visible: manage_plan_documents_with_an_intentionally_overlong_name_xy=92",
+      ]);
+      warning.mockClear();
+      const claude = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as CreatedConfig;
+      expect(warning.mock.calls.flat().filter((line) => String(line).includes("tool-name limit"))).toEqual([]);
+      const relayGrants = claude.config.toolPolicy?.preapproved?.filter((grant) => grant.server !== "cross-daemon") ?? [];
+      expect(relayGrants.map((grant) => grant.tool)).toEqual(toolNames);
+      expect(new Set(relayGrants.map((grant) => grant.server))).toEqual(new Set(["relay-work-item-tr-f1de8c51"]));
+      warning.mockClear();
+      const existing = { type: "stdio", command: "existing" };
+      const kept = await plugin.createAgent({ provider: "claude", cwd: "/repo", mcpServers: { "relay-work-item-tr-f1de8c51": existing } }) as CreatedConfig;
+      expect(kept.config.mcpServers?.["relay-work-item-tr-f1de8c51"]).toEqual(existing);
+      expect(kept.config.toolPolicy?.preapproved?.filter((grant) => grant.server === "relay-work-item-tr-f1de8c51")).toEqual([]);
+      expect(warning.mock.calls.flat().join("\n")).toContain("the agent already has an MCP server named relay-work-item-tr-f1de8c51");
+      const proxySource = readFileSync(join(plugin.stateDir, targetProxyFileName(key)), "utf8");
+      expect(proxySource).toContain(`"target":"${key}"`);
+      expect(proxySource).toContain(`"expectedManifest":"${manifest}"`);
+      expect(readRemoteTargetManifests(plugin.stateDir).map((entry) => entry.key)).toEqual([key]);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("uses structured keys for separator collisions through agent injection and calls", async () => {
@@ -1288,8 +1337,8 @@ describe("registered target configuration through the production RPC entrypoint"
     const first = remoteTargetKey("a-b", "c");
     const second = remoteTargetKey("a", "b-c");
     expect(first).not.toBe(second);
-    expect(created.config.mcpServers?.[`relay-${first}`]).toBeDefined();
-    expect(created.config.mcpServers?.[`relay-${second}`]).toBeDefined();
+    expect(created.config.mcpServers?.[relayName("a-b", "c")]).toBeDefined();
+    expect(created.config.mcpServers?.[relayName("a", "b-c")]).toBeDefined();
     await expect(plugin.callTarget(first, "lookup", {}, manifest)).resolves.toMatchObject({ result: { content: [] } });
     await expect(plugin.callTarget(second, "lookup", {}, manifest)).resolves.toMatchObject({ result: { content: [] } });
     expect(calls).toEqual(["c", "b-c"]);
