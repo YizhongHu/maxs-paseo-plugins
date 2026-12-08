@@ -989,6 +989,73 @@ describe("R2-C S2 capability gate, session cache, and warning semantics", () => 
     expect(helloCount).toBe(2);
   });
 
+  it("clears a cached FAIL when a later self-test passes for the same key", async () => {
+    let badNonce = true;
+    let targetCalls = 0;
+    const cache = createRelayCompatibilityCache(60_000);
+    const carrier = createRelayCarrier({
+      daemonVersion: "0.19.1",
+      compatibilityCache: cache,
+      log: () => {},
+      clientFactory: fakeFactory(async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+        if (request.operation !== RELAY_CARRIER_HELLO_OPERATION) {
+          targetCalls += 1;
+          return "ok";
+        }
+        const req = relayCarrierHelloRequestSchema.parse(request.payload);
+        return {
+          nonce: badNonce ? "ffffffffffffffffffffffffffffffff" : req.nonce,
+          serverId: peer.serverId,
+          protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+          plugin: CROSS_DAEMON_PLUGIN_VERSION,
+          paseo: "0.19.1",
+          operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+        };
+      }), "0.19.1", { autoHello: false }),
+    });
+
+    await expectCarrierError(carrier.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }), "version-mismatch");
+    expect(targetCalls).toBe(0);
+
+    badNonce = false; // peer repaired, no key field changed
+    await expect(carrier.selfTest(peer)).resolves.toMatchObject({ result: "pass" });
+    await expect(carrier.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false })).resolves.toBe("ok");
+    expect(targetCalls).toBe(1);
+  });
+
+  it("keeps refusing pre-dispatch with targetCalls=0 when a cached FAIL has no later PASS", async () => {
+    let helloCount = 0;
+    let targetCalls = 0;
+    const cache = createRelayCompatibilityCache(60_000);
+    const carrier = createRelayCarrier({
+      daemonVersion: "0.19.1",
+      compatibilityCache: cache,
+      log: () => {},
+      clientFactory: fakeFactory(async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+        if (request.operation !== RELAY_CARRIER_HELLO_OPERATION) {
+          targetCalls += 1;
+          return "ok";
+        }
+        helloCount += 1;
+        return {
+          nonce: "ffffffffffffffffffffffffffffffff",
+          serverId: peer.serverId,
+          protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+          plugin: CROSS_DAEMON_PLUGIN_VERSION,
+          paseo: "0.19.1",
+          operations: [RELAY_CARRIER_HELLO_OPERATION, "write"],
+        };
+      }), "0.19.1", { autoHello: false }),
+    });
+
+    await expect(carrier.call(peer, "write", { k: 1 }, { deadlineAt: Date.now() + 1000, mutating: true }))
+      .rejects.toMatchObject({ code: "version-mismatch", executionStarted: false });
+    await expect(carrier.call(peer, "write", { k: 2 }, { deadlineAt: Date.now() + 1000, mutating: true }))
+      .rejects.toMatchObject({ code: "version-mismatch", executionStarted: false });
+    expect(helloCount).toBe(1);
+    expect(targetCalls).toBe(0);
+  });
+
   it("emits ONE warning per session in capability mode for an unverified-but-capable version", async () => {
     const warnings: string[] = [];
     const cache = createRelayCompatibilityCache(60_000);

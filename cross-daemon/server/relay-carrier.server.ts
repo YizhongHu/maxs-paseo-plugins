@@ -165,6 +165,7 @@ export interface RelayCompatibilityCache {
   setPass(key: string, peerServerId: string, now?: number): void;
   getFail(key: string): string | null;
   setFail(key: string, peerServerId: string, reason: string): void;
+  clearFail(key: string): void;
   hasWarned(sessionKey: string): boolean;
   markWarned(sessionKey: string, peerServerId: string): void;
   invalidatePeer(peerServerId: string): void;
@@ -198,6 +199,9 @@ export function createRelayCompatibilityCache(ttlMs = DEFAULT_HELLO_CACHE_TTL_MS
     },
     setFail(key, peerServerId, reason) {
       failByKey.set(key, { peerServerId, reason });
+    },
+    clearFail(key) {
+      failByKey.delete(key);
     },
     hasWarned(sessionKey) {
       return warnedBySession.has(sessionKey);
@@ -951,6 +955,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
               false,
             );
           }
+          cache.clearFail(failKey);
           cache.setPass(passKey, peer.serverId, now());
           emitSessionWarnings(
             peer,
@@ -1029,7 +1034,8 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       });
       if (outcome.result === "pass") {
         const peerEval = evaluatePaseoVersion(peerVersion, { peerName: peer.name }, localCompatibility);
-        const { passKey, sessionKey } = compatibilitySessionKeys(peer, peerVersion, localCheck.version, pluginVersion);
+        const { passKey, failKey, sessionKey } = compatibilitySessionKeys(peer, peerVersion, localCheck.version, pluginVersion);
+        cache.clearFail(failKey);
         cache.setPass(passKey, peer.serverId, now());
         emitSessionWarnings(
           peer,
@@ -1061,7 +1067,8 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           const localVersion = (options.daemonVersion ?? (options.resolveDaemonVersion ? await options.resolveDaemonVersion() : readLocalDaemonVersion())) ?? "unknown";
           if (parseSemver(localVersion) !== null) {
             const localEval = evaluatePaseoVersion(localVersion, "this daemon", localCompatibility);
-            const { passKey, sessionKey } = compatibilitySessionKeys(peer, peerPaseo, localVersion, pluginVersion);
+            const { passKey, failKey, sessionKey } = compatibilitySessionKeys(peer, peerPaseo, localVersion, pluginVersion);
+            cache.clearFail(failKey);
             cache.setPass(passKey, peer.serverId, now());
             if (localEval.ok) {
               emitSessionWarnings(peer, peerPaseo, false, { version: localEval.version, warnUnverified: localEval.warnUnverified }, true, sessionKey);
