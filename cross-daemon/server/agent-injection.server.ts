@@ -19,6 +19,10 @@ const PROVIDER_CAPABILITIES = new Map<string, ProviderCapabilities>([
   ["codex", { mcp: true, preapprove: true }],
   ["opencode", { mcp: true, preapprove: false }],
   ["acp", { mcp: true, preapprove: false }],
+  // Paseo 0.19.1 ships antigravity as a plugin ACP provider with no `extends` in daemon metadata.
+  // Its ACP adapter forwards mcpServers to the agent, but offers no permission.tool_policy, so a
+  // toolPolicy would make agent creation throw ToolPolicyUnsupportedError.
+  ["antigravity", { mcp: true, preapprove: false }],
 ]);
 
 function resolveProviderBase(provider: string, metadata: ProviderMetadata, seen = new Set<string>()): string | undefined {

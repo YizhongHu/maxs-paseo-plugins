@@ -1,4 +1,4 @@
-import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
+import { execFile as execFileCallback, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { loadavg } from "node:os";
+import { homedir, loadavg, tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -144,7 +144,7 @@ type SlowCallObservation = { value: string; started: boolean; aborted: boolean; 
 type ActiveToolCall = { aborted: boolean; observation?: SlowCallObservation };
 type McpSession = { transport: StreamableHTTPServerTransport; server: McpServer; activeCall?: ActiveToolCall };
 
-async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; delayNextToolsList(delayMs: number): void; close(): Promise<void> }> {
+async function startMcpTarget(toolName: string, resultText: string, authorization?: string, options: { slowMs?: number; controlSlowMs?: number } = {}): Promise<{ url: string; tools: unknown[]; manifest: string; wasAuthorized(): boolean; wasContacted(): boolean; wasSlowAborted(): boolean; slowCommits(): number; slowCalls(): SlowCallObservation[]; toolCallValues(): string[]; delayNextToolsList(delayMs: number): void; close(): Promise<void> }> {
   const tools = [{ name: toolName, description: `${toolName} test tool`, inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
   let authorized = false;
   let contacted = false;
@@ -152,6 +152,7 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   let slowCommits = 0;
   let nextToolsListDelayMs = 0;
   const slowCalls: SlowCallObservation[] = [];
+  const toolCallValues: string[] = [];
   const sessions = new Map<string, McpSession>();
   const httpServer = createHttpServer(async (request, response) => {
     try {
@@ -167,6 +168,7 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
         const server = new McpServer({ name: toolName, version: "1.0.0" });
         let entry: McpSession;
         server.registerTool(toolName, { description: `${toolName} test tool`, inputSchema: { value: z.string() } }, async ({ value }) => {
+          toolCallValues.push(value);
           const activeCall = entry.activeCall;
           if (activeCall && (value === "slow" || value === "slow-control")) {
             const observation: SlowCallObservation = { value, started: true, aborted: false, committed: false };
@@ -229,7 +231,7 @@ async function startMcpTarget(toolName: string, resultText: string, authorizatio
   authorized = false;
   contacted = false;
   const manifest = targetManifestVersion(discovered);
-  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), delayNextToolsList: (delayMs) => { nextToolsListDelayMs = delayMs; }, close };
+  return { url, tools: discovered, manifest, wasAuthorized: () => authorized, wasContacted: () => contacted, wasSlowAborted: () => slowAborted, slowCommits: () => slowCommits, slowCalls: () => slowCalls.map((call) => ({ ...call })), toolCallValues: () => [...toolCallValues], delayNextToolsList: (delayMs) => { nextToolsListDelayMs = delayMs; }, close };
 }
 
 async function git(args: string[], cwd: string): Promise<string> {
@@ -323,7 +325,11 @@ async function invokePlugin(peer: { serverId: string; url: string }, method: str
   }
 }
 
-async function createRealAgent(peer: { serverId: string; url: string }, cwd: string): Promise<{ id: string }> {
+async function createRealAgent(peer: { serverId: string; url: string }, cwd: string, config: Record<string, unknown> = {}): Promise<{ id: string }> {
+  return withAgentClient(peer, (client) => client.createAgent({ config: { provider: "claude", cwd, ...config }, cwd } as Parameters<DaemonClient["createAgent"]>[0]));
+}
+
+async function withAgentClient<T>(peer: { serverId: string; url: string }, use: (client: DaemonClient) => Promise<T>): Promise<T> {
   const offer = parseConnectionOfferFromUrl(peer.url);
   if (!offer) throw new Error("test pairing offer did not parse");
   const config: DaemonClientConfig = {
@@ -337,7 +343,7 @@ async function createRealAgent(peer: { serverId: string; url: string }, cwd: str
   const client = new DaemonClient(config);
   try {
     await client.connect();
-    return await client.createAgent({ config: { provider: "claude", cwd }, cwd });
+    return await use(client);
   } finally {
     await client.close().catch(() => {});
   }
@@ -746,5 +752,176 @@ describe("real isolated-daemon relay carrier", () => {
     expect(alpha.slowCommits()).toBe(1);
     console.log(`REAL_DAEMON_TARGET_SLOW_SUMMARY PASS cancelled=outcome-unknown aborted=${cancelledCall.aborted} commits=${Number(cancelledCall.committed)} control=completed aborted=${controlCall.aborted} commits=${Number(controlCall.committed)}; exitCode=0`);
     console.log(`REAL_DAEMON_TARGET_SUMMARY PASS A(${a.serverId})->B(${b.serverId}) alpha+beta tools/list+tools/call; exitCode=0`);
+  }, 600_000);
+});
+
+// Opt-in: PASEO_REAL_ANTIGRAVITY=1 runs a real antigravity agent on isolated daemons. It spends one
+// short model turn and needs the `agy` CLI signed in. The default test run skips it.
+const antigravityEnabled = process.env.PASEO_REAL_ANTIGRAVITY === "1";
+const agyOnPath = antigravityEnabled && (() => {
+  try {
+    execFileSync("which", ["agy"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const antigravitySkipReason = !antigravityEnabled ? "set PASEO_REAL_ANTIGRAVITY=1 to run" : agyOnPath ? "" : "the agy CLI is not on PATH";
+if (antigravitySkipReason) console.info(`REAL_ANTIGRAVITY_SKIPPED reason="${antigravitySkipReason}"`);
+const antigravityModel = process.env.PASEO_REAL_ANTIGRAVITY_MODEL || "gemini-4-hydrogen";
+const antigravityTarget = "test-echo";
+
+type IsolatedPeer = { serverId: string; url: string };
+type AntigravityPair = { homeA: string; a: IsolatedPeer; key: string; daemonPid: number; target: Awaited<ReturnType<typeof startMcpTarget>> };
+
+async function startAntigravityPair(prefixA: string, prefixB: string, beforeStartA?: (homeA: string) => Promise<void>): Promise<AntigravityPair> {
+  const target = await startMcpTarget("echo", "ECHO");
+  // Short prefixes keep the plugin's Unix socket path under the macOS limit.
+  const homeA = await mkdtemp(join(tmpdir(), prefixA));
+  const homeB = await mkdtemp(join(tmpdir(), prefixB));
+  homes.push(homeA, homeB);
+  const portA = await reservePort();
+  const portB = await reservePort();
+  await configure(homeA, portA);
+  await configure(homeB, portB);
+  await beforeStartA?.(homeA);
+  await startDaemon(homeA, portA);
+  const daemonPid = daemons[daemons.length - 1]?.pid ?? 0;
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+  await installCrossDaemon(homeA);
+  await startDaemon(homeB, portB);
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+  await writeTargets(homeB, [{ name: antigravityTarget, url: target.url, deadlineMs: 10_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: target.manifest, tools: target.tools }, enabled: true, headerRefs: {} }]);
+  await installCrossDaemon(homeB);
+  const a = await pairing(homeA);
+  const b = await pairing(homeB);
+  const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+  await setRelayEnabled(a, true);
+  await setRelayEnabled(b, true);
+  await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
+  await setRemoteTargets(a, [{ peer: peer.serverId, target: antigravityTarget }]);
+  const cachePath = resolve(homeA, "plugin-data", "cross-daemon", "remote-target-manifests.json");
+  await waitFor(async () => JSON.parse(readFileSync(cachePath, "utf8")) as { entries?: Array<{ target?: string }> }, (cache) => cache.entries?.some((entry) => entry.target === antigravityTarget) === true, "warm remote target manifest");
+  return { homeA, a, key: remoteTargetKey(peer.serverId, antigravityTarget), daemonPid, target };
+}
+
+async function requireAntigravity(home: string, skip: (note: string) => never): Promise<void> {
+  const providers = await waitFor(
+    async () => JSON.parse(await paseo(["provider", "ls", "--home", home, "--json"])) as Array<{ provider?: string; status?: string }>,
+    (list) => list.find((entry) => entry.provider === "antigravity")?.status !== "loading",
+    "antigravity provider status",
+  );
+  const status = providers.find((entry) => entry.provider === "antigravity")?.status;
+  if (status !== "available") skip(`antigravity provider is ${status ?? "absent"} on the isolated daemon`);
+}
+
+type StoredAgentConfig = { mcpServers?: Record<string, { args?: string[]; env?: Record<string, string> }>; toolPolicy?: { preapproved?: Array<{ server?: string; tool?: string }> } };
+async function storedAgentConfig(home: string, agentId: string): Promise<StoredAgentConfig> {
+  const file = await waitFor(async () => findFile(resolve(home, "agents"), `${agentId}.json`)[0], Boolean, "stored agent record");
+  return (JSON.parse(readFileSync(file, "utf8")) as { config?: StoredAgentConfig }).config ?? {};
+}
+
+async function descendantProcesses(rootPid: number): Promise<Array<{ pid: number; command: string }>> {
+  const { stdout } = await execFile("ps", ["-axww", "-o", "pid=,ppid=,command="], { maxBuffer: 16 * 1024 * 1024 });
+  const rows = stdout.split("\n").map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter((match) => match !== null)
+    .map((match) => ({ pid: Number(match[1]), ppid: Number(match[2]), command: match[3] }));
+  const found = new Set([rootPid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const row of rows) if (found.has(row.ppid) && !found.has(row.pid)) { found.add(row.pid); grew = true; }
+  }
+  return rows.filter((row) => row.pid !== rootPid && found.has(row.pid));
+}
+
+async function processEnvHas(pid: number, entry: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFile("ps", ["eww", "-o", "command=", "-p", String(pid)], { maxBuffer: 4 * 1024 * 1024 });
+    return stdout.split(/\s+/).includes(entry);
+  } catch {
+    return false;
+  }
+}
+
+describe("real isolated-daemon antigravity injection", () => {
+  it.skipIf(antigravitySkipReason !== "")(`antigravity agent calls a relay target through the injected server${antigravitySkipReason ? ` [skipped: ${antigravitySkipReason}]` : ""}`, async (context) => {
+    const pair = await startAntigravityPair("tbag-a-", "tbag-b-");
+    await requireAntigravity(pair.homeA, context.skip);
+    const serverName = `relay-${pair.key}`;
+    const cacheDir = join(homedir(), ".gemini", "antigravity-cli", "mcp", serverName);
+    const canary = `CANARY-${randomUUID()}`;
+    try {
+      const agent = await createRealAgent(pair.a, pair.homeA, { provider: "antigravity", modeId: "full-access", model: antigravityModel, thinkingOptionId: "low" });
+      const stored = await storedAgentConfig(pair.homeA, agent.id);
+      const prompt = [
+        "List the names of the MCP servers and tools you have.",
+        `Then call the tool echo on the MCP server ${serverName} exactly once with value "${canary}", or reply NOT FOUND if that server or tool is absent.`,
+        "Call no other tool. Do not read files or run commands.",
+      ].join(" ");
+      const finish = await withAgentClient(pair.a, async (client) => {
+        await client.sendAgentMessage(agent.id, prompt);
+        return client.waitForFinish(agent.id, 240_000);
+      });
+      const timeline = await withAgentClient(pair.a, (client) => client.fetchAgentTimeline(agent.id, { limit: 200 }));
+      const timelineToolCall = JSON.stringify((timeline as { entries?: unknown[] }).entries ?? timeline)
+        .split(prompt).join("").includes(serverName);
+      const processes = await descendantProcesses(pair.daemonPid);
+      const crossDaemonProxies = processes.filter((process) => /tool-proxy\.cjs/.test(process.command));
+      const injectedCrossDaemon = crossDaemonProxies.some((process) => process.command.includes(pair.homeA));
+      const staticCrossDaemon = crossDaemonProxies.some((process) => !process.command.includes(pair.homeA));
+      const relayProxy = processes.find((process) => process.command.includes(targetProxyFileName(pair.key)));
+      const agentIdReachedProxy = relayProxy ? String(await processEnvHas(relayProxy.pid, `PASEO_AGENT_ID=${agent.id}`)) : "proxy-not-running";
+      const canaryCalls = pair.target.toolCallValues().filter((value) => value.startsWith("CANARY-"));
+      const proxyPath = resolve(pair.homeA, "plugin-data", "cross-daemon", targetProxyFileName(pair.key));
+      const proxyPinsManifest = existsSync(proxyPath) && readFileSync(proxyPath, "utf8").includes(`"expectedManifest":"${pair.target.manifest}"`);
+      console.log(`REAL_ANTIGRAVITY_SUMMARY model=${antigravityModel} relayInjected=${serverName in (stored.mcpServers ?? {})} crossDaemonInjected=${"cross-daemon" in (stored.mcpServers ?? {})} toolPolicy=${stored.toolPolicy ? "present" : "absent"} finish=${finish.status} canaryCalls=${canaryCalls.length} canaryMatches=${canaryCalls.filter((value) => value === canary).length} proxyPinsManifest=${proxyPinsManifest} timelineMentionsRelay=${timelineToolCall} cacheDir=${existsSync(cacheDir)} crossDaemonKept=${injectedCrossDaemon && staticCrossDaemon ? "both" : injectedCrossDaemon ? "injected" : staticCrossDaemon ? "static" : "none-running"} agentIdReachedProxy=${agentIdReachedProxy}`);
+      console.log(`REAL_ANTIGRAVITY_REPLY ${JSON.stringify((finish.lastMessage ?? "").slice(0, 800))}`);
+      await withAgentClient(pair.a, (client) => client.archiveAgent(agent.id)).catch(() => {});
+      expect(stored.mcpServers?.[serverName]).toEqual({ type: "stdio", command: expect.any(String), args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } });
+      expect(stored.mcpServers?.["cross-daemon"]).toBeDefined();
+      expect(stored.toolPolicy).toBeUndefined();
+      expect(finish.status).toBe("idle");
+      expect(canaryCalls).toEqual([canary]);
+      expect(proxyPinsManifest).toBe(true);
+    } finally {
+      // Remove only the tool cache agy wrote for this test's relay server.
+      if (/^relay-[A-Za-z0-9_-]+$/.test(serverName)) rmSync(cacheDir, { recursive: true, force: true });
+    }
+  }, 600_000);
+
+  it.skipIf(antigravitySkipReason !== "")(`antigravity regression legs: tool policy refused, switch off, account provider${antigravitySkipReason ? ` [skipped: ${antigravitySkipReason}]` : ""}`, async (context) => {
+    const pair = await startAntigravityPair("tbag-c-", "tbag-d-", async (homeA) => {
+      // A fresh home has no provider entries, so replacing the whole map adds only this one.
+      await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ "claude-tbp5d": { extends: "claude", label: "tbp5d" } }), "--home", homeA]);
+    });
+    await requireAntigravity(pair.homeA, context.skip);
+    const serverName = `relay-${pair.key}`;
+
+    // Created with no prompt, so no model turn runs.
+    const account = await createRealAgent(pair.a, pair.homeA, { provider: "claude-tbp5d" });
+    const accountConfig = await storedAgentConfig(pair.homeA, account.id);
+    const accountGrants = (accountConfig.toolPolicy?.preapproved ?? []).filter((grant) => grant.server === serverName || grant.server === "cross-daemon");
+    console.log(`REAL_ANTIGRAVITY_ACCOUNT_SUMMARY relayInjected=${serverName in (accountConfig.mcpServers ?? {})} grants=${accountGrants.length}`);
+    expect(accountConfig.mcpServers?.[serverName]).toBeDefined();
+    expect(accountGrants).toContainEqual(expect.objectContaining({ server: serverName, tool: "echo" }));
+    expect(accountGrants).toContainEqual(expect.objectContaining({ server: "cross-daemon", tool: "list_daemons" }));
+
+    // The grant names a server the caller supplies itself, so the request passes Paseo's check that
+    // every grant has its server, with or without plugin injection, and reaches the tool-policy check.
+    const refused = await createRealAgent(pair.a, pair.homeA, {
+      provider: "antigravity", modeId: "full-access", model: antigravityModel,
+      mcpServers: { "caller-own": { type: "stdio", command: process.execPath, args: ["--version"] } },
+      toolPolicy: { preapproved: [{ kind: "mcp", server: "caller-own", tool: "noop" }] },
+    }).then(() => "created", (error: unknown) => String(error));
+    console.log(`REAL_ANTIGRAVITY_TOOL_POLICY_SUMMARY outcome=${JSON.stringify(refused.slice(0, 300))}`);
+    // ToolPolicyUnsupportedError: the runtime refuses any tool policy for antigravity, so the plugin must not add one.
+    expect(refused).toContain("cannot preapprove exact MCP tools: its connection does not offer permission.tool_policy");
+
+    await setRelayEnabled(pair.a, false);
+    const off = await createRealAgent(pair.a, pair.homeA, { provider: "antigravity", modeId: "full-access", model: antigravityModel });
+    const offConfig = await storedAgentConfig(pair.homeA, off.id);
+    console.log(`REAL_ANTIGRAVITY_SWITCH_OFF_SUMMARY relayInjected=${serverName in (offConfig.mcpServers ?? {})} toolPolicy=${offConfig.toolPolicy ? "present" : "absent"}`);
+    expect(offConfig.mcpServers?.[serverName]).toBeUndefined();
+    expect(offConfig.toolPolicy).toBeUndefined();
+    for (const id of [account.id, off.id]) await withAgentClient(pair.a, (client) => client.archiveAgent(id)).catch(() => {});
   }, 600_000);
 });

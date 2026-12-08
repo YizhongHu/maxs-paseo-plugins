@@ -36,7 +36,20 @@ const ready = (values: Partial<CrossDaemonSettings>, revision = "r1"): Extract<S
 const on = ready({ enabled: true });
 const off = ready({ enabled: false }, "r2");
 const invalid: State = { status: "invalid", revision: "r3", error: "schema version 9 is newer" };
-type RelayTestOptions = { daemonVersion?: string; relayHandler?: RelayCarrierHandler; remoteTargetClient?: RemoteTargetClient };
+type RelayTestOptions = {
+  daemonVersion?: string;
+  relayHandler?: RelayCarrierHandler;
+  remoteTargetClient?: RemoteTargetClient;
+  /** Replaces the daemon config read seen by the agent.create hook only. */
+  agentCreateConfig?: () => Promise<{ config: Record<string, unknown> }>;
+};
+// The `agents.providers` shape a Paseo 0.19.1 daemon returns: antigravity is a built-in plugin provider with no `extends`.
+const realProviders = {
+  antigravity: { enabled: true },
+  "claude-c3e7b5a52dde": { extends: "claude", label: "Claude (account)", description: "Claude account", env: {} },
+  "codex-fcf50c3caa72": { extends: "codex", label: "Codex (account)", description: "Codex account", env: {} },
+  deepagents: { extends: "acp", command: ["deepagents", "--acp"], enabled: false },
+};
 
 function startPlugin(
   initial: State,
@@ -60,12 +73,11 @@ function startPlugin(
   const hooks = new Map<string, (input: { request: unknown }, context?: unknown) => unknown>();
   const context = { paseo: { config: { get: async () => ({ config: {
     relay: { enabled: relayEnabled },
-    providers: {
-      "claude-c3e7b5a52dde": { extends: "claude" },
-      "codex-fcf50c3caa72": { extends: "codex" },
-      antigravity: { extends: "acp" },
-    },
+    providers: realProviders,
   } }) } } as unknown as PaseoApi };
+  const agentCreateContext = relayOptions.agentCreateConfig
+    ? { paseo: { config: { get: relayOptions.agentCreateConfig } } as unknown as PaseoApi }
+    : context;
   const server = {
     registerSettings: () => {
       const contracts = settingsRpc(crossDaemonSettings.id);
@@ -132,7 +144,7 @@ function startPlugin(
       await Promise.all([...listeners].map((listener) => listener(next)));
     },
     settle: () => new Promise((resolve) => setTimeout(resolve, 10)),
-    createAgent: async (config: object) => hooks.get("agent.create")!({ request: { config } }, context),
+    createAgent: async (config: object) => hooks.get("agent.create")!({ request: { config } }, agentCreateContext),
     callTool: async (name: string, args: object) => callTool(join(await (stateDirOverride ?? Promise.resolve(stateDir)), "tools.sock"), name, args),
     callTarget: async (target: string, name: string, args: object, expectedManifest?: string) => callSocket(join(await (stateDirOverride ?? Promise.resolve(stateDir)), "tools.sock"), {
       type: "target-call", target, name, arguments: args, ...(expectedManifest ? { expectedManifest } : {}), callerAgentId: null,
@@ -877,14 +889,14 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(configured.seenRequests).toHaveLength(0);
   });
 
-  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient, stateDirOverride?: Promise<string>, storedPeers: Peer[] = [tower]) {
+  function remotePlugin(remoteTargets: CrossDaemonSettings["remoteTargets"] = [{ peer: "tower", target: "example-target" }], client?: RemoteTargetClient, stateDirOverride?: Promise<string>, storedPeers: Peer[] = [tower], agentCreateConfig?: RelayTestOptions["agentCreateConfig"]) {
     const tools = [{ name: "lookup", description: "Read", inputSchema: { type: "object", properties: { id: { type: "string" } } } }];
     const manifest = targetManifestVersion(tools);
     const remoteTargetClient: RemoteTargetClient = client ?? {
       listTools: async () => ({ manifest, result: { tools } }),
       callTool: async (_peer, _target, name, args) => ({ manifest, result: { content: [{ type: "text", text: JSON.stringify({ name, args }) }] } }),
     };
-    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), storedPeers, stateDirOverride, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient }) };
+    return { tools, manifest, plugin: startPlugin(ready({ enabled: true, remoteTargets }), storedPeers, stateDirOverride, true, testDaemonKey, undefined, registerCrossDaemon, { remoteTargetClient, agentCreateConfig }) };
   }
 
   it("discovers a peer registration through the production agent.create entrypoint", async () => {
@@ -907,6 +919,61 @@ describe("registered target configuration through the production RPC entrypoint"
     expect(proxySource).toContain(`"expectedManifest":"${manifest}"`);
     expect(JSON.stringify(proxySource)).not.toContain("127.0.0.1");
     expect(tools).toHaveLength(1);
+  });
+
+  type CreatedConfig = { config: { mcpServers?: Record<string, { args?: string[] }>; toolPolicy?: { preapproved?: { server: string; tool: string }[] } } };
+
+  it("injects antigravity through the production agent.create entrypoint without a tool policy", async () => {
+    vi.resetModules();
+    const key = remoteTargetKey("tower", "example-target");
+    const metadataReads: [string, RelayTestOptions["agentCreateConfig"]][] = [
+      ["real", undefined],
+      ["empty", async () => ({ config: { relay: { enabled: true } } })],
+      ["erroring", async () => { throw new Error("config read failed"); }],
+    ];
+    for (const [, read] of metadataReads) {
+      const { plugin } = remotePlugin(undefined, undefined, undefined, [tower], read);
+      const created = await plugin.createAgent({ provider: "antigravity", cwd: "/repo" }) as CreatedConfig;
+      expect(created.config.mcpServers?.["cross-daemon"]).toBeDefined();
+      expect(created.config.mcpServers?.[`relay-${key}`]?.args?.[0]).toContain(targetProxyFileName(key));
+      expect(created.config.toolPolicy).toBeUndefined();
+      const ownPolicy = { preapproved: [{ kind: "mcp", server: "github", tool: "search" }] };
+      const withPolicy = await plugin.createAgent({ provider: "antigravity", cwd: "/repo", toolPolicy: ownPolicy }) as CreatedConfig;
+      expect(withPolicy.config.mcpServers?.[`relay-${key}`]).toBeDefined();
+      expect(withPolicy.config.toolPolicy).toEqual(ownPolicy);
+      const existing = { type: "stdio", command: "existing" };
+      const kept = await plugin.createAgent({ provider: "antigravity", cwd: "/repo", mcpServers: { [`relay-${key}`]: existing } }) as CreatedConfig;
+      expect(kept.config.mcpServers?.[`relay-${key}`]).toEqual(existing);
+      for (const provider of ["antigravity-imaginary", "Antigravity", "antigravityx"]) {
+        const lookalike = await plugin.createAgent({ provider, cwd: "/repo" }) as CreatedConfig;
+        expect(lookalike.config.mcpServers).toBeUndefined();
+      }
+    }
+  });
+
+  it("grants account providers their relay tools and fails closed when the metadata read throws", async () => {
+    vi.resetModules();
+    const key = remoteTargetKey("tower", "example-target");
+    const { plugin } = remotePlugin();
+    for (const provider of ["claude-c3e7b5a52dde", "codex-fcf50c3caa72"]) {
+      const created = await plugin.createAgent({ provider, cwd: "/repo" }) as CreatedConfig;
+      expect(created.config.mcpServers?.[`relay-${key}`]).toBeDefined();
+      expect(created.config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: `relay-${key}`, tool: "lookup" });
+      expect(created.config.toolPolicy?.preapproved).toContainEqual({ kind: "mcp", server: "cross-daemon", tool: "list_daemons" });
+    }
+    const failing = remotePlugin(undefined, undefined, undefined, [tower], async () => { throw new Error("config read failed"); });
+    const closed = await failing.plugin.createAgent({ provider: "claude-c3e7b5a52dde", cwd: "/repo" }) as CreatedConfig;
+    expect(closed.config.mcpServers).toBeUndefined();
+    expect(closed.config.toolPolicy).toBeUndefined();
+  });
+
+  it("injects nothing into antigravity while the caller switch is off", async () => {
+    vi.resetModules();
+    const { plugin } = remotePlugin();
+    await plugin.switchTo(off);
+    const created = await plugin.createAgent({ provider: "antigravity", cwd: "/repo" }) as CreatedConfig;
+    expect(created.config.mcpServers?.[`relay-${remoteTargetKey("tower", "example-target")}`]).toBeUndefined();
+    expect(created.config.toolPolicy).toBeUndefined();
   });
 
   it("does not inject a peer registration while the caller switch is off", async () => {
