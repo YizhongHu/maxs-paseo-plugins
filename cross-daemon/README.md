@@ -183,10 +183,21 @@ say the same:
 
 ## Agent tools
 
-Every new Claude, Codex or OpenCode agent on a daemon with the plugin gets a `cross-daemon` MCP
-server. Other providers are left unchanged: Paseo refuses to create them with MCP servers or tool
-approvals. Claude and Codex agents get the tools pre-approved; OpenCode does not, because a tool
-policy turns off its auto-accept.
+Every new agent of a supported provider on a daemon with the plugin gets a `cross-daemon` MCP
+server, plus one `relay-<key>` server per selected remote target. Supported providers:
+
+- Claude and Codex, including account providers that extend them: tools are pre-approved.
+- OpenCode and custom ACP providers: tools are injected without pre-approval, because a tool policy
+  turns off OpenCode's auto-accept.
+- Antigravity: tools are injected without pre-approval. Paseo forwards MCP servers to it but has no
+  tool policy for it, and refuses to create an Antigravity agent that has one.
+
+Other providers are left unchanged: Paseo refuses to create them with MCP servers or tool approvals.
+A provider name that only looks like a supported one gets nothing.
+
+Antigravity also loads its own global MCP config. If that config already defines a server named
+`cross-daemon`, the agent sees two servers with that name, and Antigravity decides which one it
+keeps. `relay-<key>` names do not collide with it.
 
 An agent keeps the tools it was created with. Agents created before the plugin, or before an
 update that adds a tool, do not see the new tools.

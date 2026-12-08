@@ -2,11 +2,15 @@ import { describe, expect, it } from "vitest";
 import { withCrossDaemonTools, type ProviderMetadata } from "./agent-injection.server";
 
 const launch = { command: "/usr/local/bin/node", proxyPath: "/home/p/.paseo/plugin-data/cross-daemon/tool-proxy.cjs" };
-const accountProviders: ProviderMetadata = {
-  "claude-account": { extends: "claude" },
-  "codex-account": { extends: "codex" },
-  antigravity: { extends: "acp" },
-};
+// The shape Paseo 0.19.1 returns from config.get(): antigravity is a built-in plugin provider with no `extends`.
+const realProviders = {
+  antigravity: { enabled: true },
+  "claude-account": { extends: "claude", label: "Claude (account)", description: "Claude account", env: {} },
+  "codex-account": { extends: "codex", label: "Codex (account)", description: "Codex account", env: {} },
+  deepagents: { extends: "acp", command: ["deepagents", "--acp"], enabled: false },
+} as unknown as ProviderMetadata;
+const accountProviders: ProviderMetadata = realProviders;
+const relayTarget = { name: "example-target", command: launch.command, proxyPath: "/tmp/target-proxy.cjs", tools: [{ name: "echo", inputSchema: { type: "object" } }] };
 
 describe("withCrossDaemonTools", () => {
   it("gives a Claude agent the cross-daemon tool server", () => {
@@ -43,15 +47,62 @@ describe("withCrossDaemonTools", () => {
   });
 
   it("follows daemon-resolved account and ACP provider metadata", () => {
-    for (const provider of ["claude-account", "codex-account", "antigravity"]) {
+    for (const provider of ["claude-account", "codex-account", "deepagents"]) {
       const config = withCrossDaemonTools({ provider, cwd: "/repo" }, launch, ["list_daemons"], [], accountProviders);
       expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
     }
   });
 
+  it("gives account providers the relay servers and their grants", () => {
+    for (const provider of ["claude-account", "codex-account"]) {
+      const config = withCrossDaemonTools({ provider, cwd: "/repo" }, launch, ["list_daemons"], [relayTarget], realProviders);
+      expect(config.mcpServers?.["relay-example-target"]).toBeDefined();
+      expect(config.toolPolicy?.preapproved).toEqual([
+        { kind: "mcp", server: "cross-daemon", tool: "list_daemons" },
+        { kind: "mcp", server: "relay-example-target", tool: "echo" },
+      ]);
+    }
+  });
+
+  it("gives antigravity the tools and relay servers without a tool policy, with real or empty metadata", () => {
+    for (const metadata of [realProviders, {}]) {
+      const config = withCrossDaemonTools({ provider: "antigravity", cwd: "/repo" }, launch, ["list_daemons"], [relayTarget], metadata);
+      expect(config.mcpServers?.["cross-daemon"]).toBeDefined();
+      expect(config.mcpServers?.["relay-example-target"]).toEqual({
+        type: "stdio",
+        command: launch.command,
+        args: ["/tmp/target-proxy.cjs"],
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      });
+      expect(config.toolPolicy).toBeUndefined();
+    }
+  });
+
+  it("passes an antigravity agent's own tool policy through without adding grants", () => {
+    const toolPolicy = { preapproved: [{ kind: "mcp" as const, server: "github", tool: "search" }] };
+    const config = withCrossDaemonTools({ provider: "antigravity", cwd: "/repo", toolPolicy }, launch, ["list_daemons"], [relayTarget], realProviders);
+    expect(config.mcpServers?.["relay-example-target"]).toBeDefined();
+    expect(config.toolPolicy).toBe(toolPolicy);
+  });
+
+  it("does not overwrite an antigravity agent's server with the same registration name", () => {
+    const existing = { type: "stdio" as const, command: "existing" };
+    const config = withCrossDaemonTools(
+      { provider: "antigravity", cwd: "/repo", mcpServers: { "relay-example-target": existing } }, launch, ["list_daemons"], [relayTarget], realProviders,
+    );
+    expect(config.mcpServers?.["relay-example-target"]).toBe(existing);
+  });
+
   it("rejects a lookalike provider that is absent from daemon metadata", () => {
-    const original = { provider: "codex-imaginary", cwd: "/repo" };
-    expect(withCrossDaemonTools(original, launch, ["list_daemons"], [], accountProviders)).toBe(original);
+    for (const provider of ["codex-imaginary", "antigravity-imaginary", "Antigravity", "antigravityx"]) {
+      const original = { provider, cwd: "/repo" };
+      expect(withCrossDaemonTools(original, launch, ["list_daemons"], [relayTarget], accountProviders)).toBe(original);
+    }
+  });
+
+  it("fails closed for account providers when daemon metadata is unavailable", () => {
+    const original = { provider: "claude-account", cwd: "/repo" };
+    expect(withCrossDaemonTools(original, launch, ["list_daemons"], [relayTarget], {})).toBe(original);
   });
 
   it("adds one server per enabled registration with exact discovered tools and approvals", () => {
