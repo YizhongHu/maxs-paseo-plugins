@@ -1,18 +1,26 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { buildHostRelayWebSocketUrl, importHostPackage, parseHostConnectionOffer, resolveHostPackage } from "./host-runtime.server";
 import {
+  hasCarrierProtocolOverlap,
   RELAY_CARRIER_CLIENT_VERSION,
   RELAY_CARRIER_DAEMON_VERSION,
+  RELAY_CARRIER_HELLO_DEADLINE_MS,
+  RELAY_CARRIER_HELLO_OPERATION,
   RELAY_CARRIER_MAX_REQUEST_BYTES,
   RELAY_CARRIER_MAX_RESPONSE_BYTES,
   RELAY_CARRIER_MAX_DEADLINE_MS,
+  RELAY_CARRIER_PROTOCOL_RANGE,
   RELAY_CARRIER_PROTOCOL_VERSION,
   RELAY_CARRIER_OVERSIZE_HINT,
+  RELAY_COMPATIBILITY,
+  relayCarrierHelloReplySchema,
   relayCarrierReplySchema,
   relayCarrierRequestSchema,
+  type RelayCarrierHelloReply,
+  type RelayCarrierProtocolRange,
   type RelayCarrierReply,
   type RelayCarrierRequest,
 } from "../shared/relay-carrier.shared";
@@ -149,11 +157,18 @@ export interface RelayCarrierOptions {
   log?: (message: string) => void;
 }
 
+export interface RelayCarrierServerInfo {
+  version?: string | null;
+  serverId?: string;
+}
+
 export interface RelayCarrierCallOptions {
   requestId?: string;
   deadlineAt: number;
   mutating: boolean;
   signal?: AbortSignal;
+  onServerInfo?: (info: RelayCarrierServerInfo | null) => void;
+  onRemoteError?: (error: { code: RelayCarrierErrorCode; executionStarted: boolean }) => void;
 }
 
 export interface RelayCarrierHandler {
@@ -402,7 +417,9 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         ensureNotAborted(false);
         const beforeDispatch = remaining();
         if (beforeDispatch <= 0) throw expiredError();
-        const peerVersion = client.getLastServerInfoMessage()?.version ?? null;
+        const serverInfo = client.getLastServerInfoMessage();
+        callOptions.onServerInfo?.(serverInfo);
+        const peerVersion = serverInfo?.version ?? null;
         if (peerVersion !== RELAY_CARRIER_DAEMON_VERSION) {
           throw new RelayCarrierError("version-mismatch", safeMessage("version-mismatch"), requestId);
         }
@@ -434,6 +451,10 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         // cancellation is observed immediately afterwards. Before this point, a
         // dispatched mutation remains outcome-unknown.
         if (reply.data.status === "error") {
+          callOptions.onRemoteError?.({
+            code: reply.data.error.code,
+            executionStarted: reply.data.error.executionStarted,
+          });
           const oversizeOutcome = reply.data.error.code === "outcome-unknown" && reply.data.error.message === RELAY_CARRIER_OVERSIZE_HINT;
           throw new RelayCarrierError(
             reply.data.error.code,
@@ -473,5 +494,131 @@ async function peerConnectionConfig(peer: Peer): Promise<Pick<DaemonClientConfig
     }),
     e2ee: { enabled: true, daemonPublicKeyB64: offer.daemonPublicKeyB64 },
   };
+}
+
+export type SelfTestClassification = "pass" | "pass-legacy" | "fail" | "unreachable";
+
+export interface SelfTestPeerResult {
+  result: SelfTestClassification;
+  paseo: string | null;
+  protocol: RelayCarrierProtocolRange | null;
+  reason?: string;
+  reply?: RelayCarrierHelloReply;
+}
+
+export interface SelfTestPeerOptions extends RelayCarrierOptions {
+  deadlineMs?: number;
+  signal?: AbortSignal;
+  verifiedPaseoVersions?: readonly string[];
+}
+
+export async function selfTestPeer(peer: Peer, options: SelfTestPeerOptions = {}): Promise<SelfTestPeerResult> {
+  const nonce = randomBytes(16).toString("hex");
+  const deadlineMs = Math.min(Math.max(0, options.deadlineMs ?? RELAY_CARRIER_HELLO_DEADLINE_MS), RELAY_CARRIER_MAX_DEADLINE_MS);
+  const verifiedVersions = options.verifiedPaseoVersions ?? RELAY_COMPATIBILITY.verifiedPaseoVersions;
+  const carrier = createRelayCarrier({ ...options, timeoutMs: options.timeoutMs ?? deadlineMs });
+  const observation: {
+    serverInfo: RelayCarrierServerInfo | null;
+    remoteError?: { code: RelayCarrierErrorCode; executionStarted: boolean };
+  } = { serverInfo: null };
+
+  try {
+    const rawReply = await carrier.call(
+      peer,
+      RELAY_CARRIER_HELLO_OPERATION,
+      { nonce, protocol: RELAY_CARRIER_PROTOCOL_RANGE },
+      {
+        deadlineAt: Date.now() + deadlineMs,
+        mutating: false,
+        signal: options.signal,
+        onServerInfo: (info) => { observation.serverInfo = info; },
+        onRemoteError: (err) => { observation.remoteError = err; },
+      },
+    );
+    const { serverInfo } = observation;
+    const parsed = relayCarrierHelloReplySchema.safeParse(rawReply);
+    if (!parsed.success) {
+      const peerPaseo = serverInfo?.version ?? null;
+      return {
+        result: "fail",
+        paseo: peerPaseo,
+        protocol: null,
+        reason: `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: reply was not a valid hello`,
+      };
+    }
+    const reply = parsed.data;
+    const peerPaseo = reply.paseo || serverInfo?.version || null;
+    if (reply.nonce !== nonce) {
+      return {
+        result: "fail",
+        paseo: peerPaseo,
+        protocol: reply.protocol,
+        reason: `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: nonce did not match`,
+      };
+    }
+    if (reply.serverId !== peer.serverId || (serverInfo?.serverId !== undefined && reply.serverId !== serverInfo.serverId)) {
+      const expectedId = serverInfo?.serverId !== undefined && serverInfo.serverId !== peer.serverId
+        ? `${peer.serverId}/${serverInfo.serverId}`
+        : peer.serverId;
+      return {
+        result: "fail",
+        paseo: peerPaseo,
+        protocol: reply.protocol,
+        reason: `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: reply came from ${reply.serverId} instead of ${expectedId}`,
+      };
+    }
+    if (!hasCarrierProtocolOverlap(reply.protocol, RELAY_CARRIER_PROTOCOL_RANGE)) {
+      return {
+        result: "fail",
+        paseo: peerPaseo,
+        protocol: reply.protocol,
+        reason: `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: no shared carrier protocol (peer ${reply.protocol.min}-${reply.protocol.max}, this daemon ${RELAY_CARRIER_PROTOCOL_RANGE.min}-${RELAY_CARRIER_PROTOCOL_RANGE.max})`,
+      };
+    }
+    return {
+      result: "pass",
+      paseo: peerPaseo,
+      protocol: reply.protocol,
+      reply,
+    };
+  } catch (error) {
+    const { serverInfo, remoteError } = observation;
+    const peerPaseo = serverInfo?.version ?? null;
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (remoteError) {
+      if (remoteError.code === "unavailable" && remoteError.executionStarted === false) {
+        if (serverInfo?.serverId !== undefined && serverInfo.serverId !== peer.serverId) {
+          return {
+            result: "fail",
+            paseo: peerPaseo,
+            protocol: null,
+            reason: `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: reply came from ${serverInfo.serverId} instead of ${peer.serverId}`,
+          };
+        }
+        if (peerPaseo !== null && verifiedVersions.includes(peerPaseo)) {
+          return {
+            result: "pass-legacy",
+            paseo: peerPaseo,
+            protocol: null,
+            reason: `peer ${peer.name} runs an older cross-daemon without ${RELAY_CARRIER_HELLO_OPERATION} on verified Paseo ${peerPaseo}`,
+          };
+        }
+        return {
+          result: "fail",
+          paseo: peerPaseo,
+          protocol: null,
+          reason: `peer ${peer.name} runs an older cross-daemon without the self-test, and Paseo ${peerPaseo ?? "unknown"} is not verified for it; update cross-daemon on ${peer.name}`,
+        };
+      }
+      if (remoteError.code === "timeout" || remoteError.code === "unavailable") {
+        return { result: "unreachable", paseo: peerPaseo, protocol: null, reason: errorMessage };
+      }
+      return { result: "fail", paseo: peerPaseo, protocol: null, reason: errorMessage };
+    }
+    if (error instanceof RelayCarrierError && (error.code === "version-mismatch" || error.code === "malformed")) {
+      return { result: "fail", paseo: peerPaseo, protocol: null, reason: error.message };
+    }
+    return { result: "unreachable", paseo: peerPaseo, protocol: null, reason: errorMessage };
+  }
 }
 

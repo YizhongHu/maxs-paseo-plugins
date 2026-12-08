@@ -82,7 +82,25 @@ pairing link and relay password are the transport gate. The receiver cannot see 
 so a per-peer allowlist cannot be enforced at the receiver; callers must retain the existing
 cross-daemon access policy as their local gate.
 
-The interim carrier is pinned to `@getpaseo/client` **0.19.1** and Paseo daemon/app **0.19.1**.
+The interim carrier is pinned to `@getpaseo/client` **0.19.1** and Paseo daemon/app **0.19.1**,
+configured in `shared/relay-compatibility.json` (`"schema": 1`, `"policy": "exact"`,
+`"minPaseoVersion": "0.19.1"`, `"verifiedPaseoVersions": ["0.19.1"]`,
+`"carrierProtocol": { "min": 1, "max": 1 }`, `"selfTest": { "operation": "carrier.hello",
+"deadlineMs": 10000 }`). `shared/relay-carrier.shared.ts` derives its version and protocol
+constants from that contract file, so existing pin enforcement stays unchanged while `policy` is
+`"exact"`. `shared/relay-compatibility.json` ships in the package so external deployment and
+provisioning tooling may read it directly.
+
+`cross-daemon.relay` always registers the non-mutating `carrier.hello` self-test operation whenever
+the plugin loads (regardless of target-relay settings or test environment flags). It accepts
+`{ nonce, protocol: { min, max } }` and replies with
+`{ nonce, serverId, protocol: { min, max }, plugin, paseo, operations }`. On the caller side,
+`selfTestPeer(peer)` sends `carrier.hello` through `createRelayCarrier`, verifies the echoed
+nonce, `serverId`, and protocol range overlap, and classifies the peer as `pass`, `pass-legacy`
+(for an older receiver returning `unavailable` with `executionStarted: false` on a version listed
+in `verifiedPaseoVersions`), `fail`, or `unreachable`. Existing operations are not yet gated on
+`selfTestPeer`.
+
 Paseo compiles a plugin from its installed folder, and a Git install has no `node_modules` there,
 so the plugin never imports `@getpaseo/client` or a runtime `@getpaseo/protocol` module by name.
 `server/host-runtime.server.ts` loads `DaemonClient`, `parseConnectionOfferFromUrl` and

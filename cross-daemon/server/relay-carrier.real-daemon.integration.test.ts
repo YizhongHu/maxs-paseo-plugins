@@ -114,7 +114,7 @@ async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean, 
 }
 
 async function startDaemon(home: string, port: number, extraEnv: NodeJS.ProcessEnv = {}): Promise<void> {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv, PASEO_CROSS_DAEMON_TEST_ECHO: "1" };
+  const env: NodeJS.ProcessEnv = { ...process.env, PASEO_CROSS_DAEMON_TEST_ECHO: "1", ...extraEnv };
   if (extraEnv.PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG) env.PASEO_CROSS_DAEMON_TEST_TARGETS = "1";
   delete env.VITEST;
   delete env.VITEST_WORKER_ID;
@@ -262,33 +262,37 @@ function findFile(directory: string, name: string): string[] {
 // selects another commit; the default is HEAD, and uncommitted plugin changes fail the run so it
 // never tests code other than what it reports.
 const pluginFolder = resolve(import.meta.dirname, "..");
-let installSourcePromise: Promise<{ url: string; ref: string }> | undefined;
-let installClone: string | undefined;
-function cleanGitInstallSource(): Promise<{ url: string; ref: string }> {
-  installSourcePromise ??= (async () => {
-    const changes = await git(["status", "--porcelain", "--untracked-files=all", "--", "."], pluginFolder);
-    if (changes !== "") throw new Error(`cross-daemon has uncommitted changes; commit them before the real-daemon run:\n${changes}`);
-    const repository = await git(["rev-parse", "--show-toplevel"], pluginFolder);
-    const ref = await git(["rev-parse", "--verify", `${process.env.CROSS_DAEMON_INSTALL_REF || "HEAD"}^{commit}`], pluginFolder);
-    installClone = await mkdtemp("/tmp/cd-clone-");
-    await git(["clone", "--quiet", "--no-local", repository, installClone], pluginFolder);
-    await git(["checkout", "--quiet", "--detach", ref], installClone);
-    const nodeModules = findNodeModules(installClone);
-    if (nodeModules.length > 0) throw new Error(`clean clone contains node_modules: ${nodeModules.join(", ")}`);
-    console.log(`REAL_DAEMON_INSTALL_SOURCE ref=${ref} node_modules=0`);
-    return { url: pathToFileURL(installClone).href, ref };
-  })();
-  return installSourcePromise;
+const installSourcePromises = new Map<string, Promise<{ url: string; ref: string }>>();
+const installClones: string[] = [];
+function cleanGitInstallSource(requestedRef = process.env.CROSS_DAEMON_INSTALL_REF || "HEAD"): Promise<{ url: string; ref: string }> {
+  let promise = installSourcePromises.get(requestedRef);
+  if (!promise) {
+    promise = (async () => {
+      const changes = await git(["status", "--porcelain", "--untracked-files=all", "--", "."], pluginFolder);
+      if (changes !== "") throw new Error(`cross-daemon has uncommitted changes; commit them before the real-daemon run:\n${changes}`);
+      const repository = await git(["rev-parse", "--show-toplevel"], pluginFolder);
+      const ref = await git(["rev-parse", "--verify", `${requestedRef}^{commit}`], pluginFolder);
+      const installClone = await mkdtemp("/tmp/cd-clone-");
+      installClones.push(installClone);
+      await git(["clone", "--quiet", "--no-local", repository, installClone], pluginFolder);
+      await git(["checkout", "--quiet", "--detach", ref], installClone);
+      const nodeModules = findNodeModules(installClone);
+      if (nodeModules.length > 0) throw new Error(`clean clone contains node_modules: ${nodeModules.join(", ")}`);
+      console.log(`REAL_DAEMON_INSTALL_SOURCE ref=${ref} node_modules=0`);
+      return { url: pathToFileURL(installClone).href, ref };
+    })();
+    installSourcePromises.set(requestedRef, promise);
+  }
+  return promise;
 }
 
 function removeInstallClone(): void {
-  if (installClone) rmSync(installClone, { recursive: true, force: true });
-  installClone = undefined;
-  installSourcePromise = undefined;
+  for (const installClone of installClones.splice(0)) rmSync(installClone, { recursive: true, force: true });
+  installSourcePromises.clear();
 }
 
-async function installCrossDaemon(home: string): Promise<void> {
-  const source = await cleanGitInstallSource();
+async function installCrossDaemon(home: string, requestedRef?: string): Promise<void> {
+  const source = await cleanGitInstallSource(requestedRef);
   await paseoWithoutOutput(["plugin", "add", source.url, "--ref", source.ref, "--path", "cross-daemon", "--home", home, "--json"]);
   const installed = resolve(home, "plugins", "cross-daemon");
   expect(findFile(installed, "paseo-plugin.json").length).toBeGreaterThan(0);
@@ -538,6 +542,79 @@ describe("real isolated-daemon relay carrier", () => {
       expect(measurement.status).toBe("PASS");
     }
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
+  }, 300_000);
+
+  it.skipIf(!enabled)("runs carrier.hello self-test both directions on head and detects base 258d1b63 as pass-legacy", async () => {
+    const homeA = await mkdtemp("/tmp/cd-hello-a-");
+    const homeB = await mkdtemp("/tmp/cd-hello-b-");
+    const homePlain = await mkdtemp("/tmp/cd-hello-p-");
+    const homeLegacy = await mkdtemp("/tmp/cd-hello-l-");
+    homes.push(homeA, homeB, homePlain, homeLegacy);
+    const [portA, portB, portPlain, portLegacy] = await Promise.all([reservePort(), reservePort(), reservePort(), reservePort()]);
+    await Promise.all([
+      configure(homeA, portA),
+      configure(homeB, portB),
+      configure(homePlain, portPlain),
+      configure(homeLegacy, portLegacy),
+    ]);
+
+    await startDaemon(homeA, portA);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeA);
+
+    await startDaemon(homeB, portB);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeB);
+
+    // Receiver with no test env flags and default switched-off settings must still answer carrier.hello.
+    await startDaemon(homePlain, portPlain, { PASEO_CROSS_DAEMON_TEST_ECHO: "0" });
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homePlain);
+
+    const baseRef = process.env.CROSS_DAEMON_BASE_REF || "258d1b6304b61bf6a5048cffe101814897449e1f";
+    await startDaemon(homeLegacy, portLegacy, { PASEO_CROSS_DAEMON_TEST_ECHO: "0" });
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+    await installCrossDaemon(homeLegacy, baseRef);
+
+    const [a, b, plain, legacy] = await Promise.all([pairing(homeA), pairing(homeB), pairing(homePlain), pairing(homeLegacy)]);
+
+    const helloAB = await invokePlugin(a, "cross-daemon.test-hello-trigger", {
+      peer: { serverId: b.serverId, name: "isolated-b", link: b.url },
+    });
+    const helloBA = await invokePlugin(b, "cross-daemon.test-hello-trigger", {
+      peer: { serverId: a.serverId, name: "isolated-a", link: a.url },
+    });
+    const helloPlain = await invokePlugin(a, "cross-daemon.test-hello-trigger", {
+      peer: { serverId: plain.serverId, name: "isolated-plain", link: plain.url },
+    });
+    const helloLegacy = await invokePlugin(a, "cross-daemon.test-hello-trigger", {
+      peer: { serverId: legacy.serverId, name: "isolated-legacy", link: legacy.url },
+    });
+
+    expect(helloAB).toMatchObject({
+      result: "pass",
+      paseo: "0.19.1",
+      protocol: { min: 1, max: 1 },
+      reply: { serverId: b.serverId, paseo: "0.19.1", operations: expect.arrayContaining(["carrier.hello"]) },
+    });
+    expect(helloBA).toMatchObject({
+      result: "pass",
+      paseo: "0.19.1",
+      protocol: { min: 1, max: 1 },
+      reply: { serverId: a.serverId, paseo: "0.19.1", operations: expect.arrayContaining(["carrier.hello"]) },
+    });
+    expect(helloPlain).toMatchObject({
+      result: "pass",
+      paseo: "0.19.1",
+      protocol: { min: 1, max: 1 },
+      reply: { serverId: plain.serverId, paseo: "0.19.1", operations: expect.arrayContaining(["carrier.hello"]) },
+    });
+    expect(helloLegacy).toMatchObject({
+      result: "pass-legacy",
+      paseo: "0.19.1",
+      protocol: null,
+    });
+    console.log(`REAL_DAEMON_HELLO_SUMMARY PASS head<->head=pass head->plain=pass head->base(${baseRef.slice(0, 8)})=pass-legacy; exitCode=0`);
   }, 300_000);
 
   it.skipIf(!enabled)("injects a remote target through the production agent launch path", async () => {

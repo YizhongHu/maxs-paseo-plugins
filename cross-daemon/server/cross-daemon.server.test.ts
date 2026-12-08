@@ -7,10 +7,16 @@ import { settingsRpc } from "@getpaseo/plugin";
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CrossDaemonSettings, crossDaemonSettings, type Peer } from "../shared/cross-daemon.shared";
-import { RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
+import {
+  CROSS_DAEMON_PLUGIN_VERSION,
+  RELAY_CARRIER_HELLO_OPERATION,
+  RELAY_CARRIER_MAX_RESPONSE_BYTES,
+  RELAY_CARRIER_PROTOCOL_RANGE,
+  RELAY_CARRIER_PROTOCOL_VERSION,
+} from "../shared/relay-carrier.shared";
 import { TARGET_REGISTRY_MAX_RESPONSE_BYTES, targetRegistrationConfigSchema, type TargetRegistrationConfig } from "../shared/target-registry.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
-import { createHostDaemonClient, createRelayCarrier, handleRelayCarrierRequest, RelayCarrierError, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import { createHostDaemonClient, createRelayCarrier, handleRelayCarrierRequest, RelayCarrierError, selfTestPeer, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 import { createPasswordSealer } from "./password-sealer.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
@@ -1500,5 +1506,74 @@ describe("registered target configuration through the production RPC entrypoint"
     const secondUrl = configured.seenRequests.filter(({ url }) => url.includes("43124"));
     expect(secondUrl[0]?.method).toBe("initialize");
     expect(secondUrl[0]?.headers["mcp-session-id"]).toBeUndefined();
+  });
+
+  it("registers carrier.hello whenever the plugin loads, regardless of switch or test env", async () => {
+    for (const initialState of [off, invalid, on]) {
+      const plugin = startPlugin(initialState);
+      const result = await selfTestPeer(
+        { serverId: "srv_tower", name: "tower", link: "https://relay.test/tower" },
+        {
+          clientSdkVersion: "0.19.1",
+          daemonVersion: "0.19.1",
+          log: () => {},
+          clientFactory: {
+            create: () => ({
+              connect: async () => {},
+              close: async () => {},
+              getLastServerInfoMessage: () => ({ serverId: "srv_tower", version: "0.19.1" }),
+              invokePluginRpc: async (_pluginId, _method, input) => plugin.call("cross-daemon.relay", input),
+            }),
+          },
+        },
+      );
+      expect(result).toMatchObject({
+        result: "pass",
+        paseo: "0.19.1",
+        protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+        reply: {
+          serverId: "srv_tower",
+          plugin: CROSS_DAEMON_PLUGIN_VERSION,
+          paseo: "0.19.1",
+          operations: [RELAY_CARRIER_HELLO_OPERATION],
+        },
+      });
+    }
+
+    const nonce = "0123456789abcdef0123456789abcdef";
+    const pluginWithTargets = startPlugin(on, [], undefined, true, testDaemonKey, createTargetExecutor({ registry: createTargetRegistry([]) }));
+    await expect(pluginWithTargets.call("cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: RELAY_CARRIER_HELLO_OPERATION,
+      deadlineMs: 1000,
+      mutating: false,
+      payload: { nonce, protocol: RELAY_CARRIER_PROTOCOL_RANGE },
+    })).resolves.toMatchObject({
+      status: "ok",
+      payload: {
+        nonce,
+        serverId: "srv_tower",
+        operations: [RELAY_CARRIER_HELLO_OPERATION, "mcp.tools/list", "mcp.tools/call"],
+      },
+    });
+
+    await expect(pluginWithTargets.call("cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: RELAY_CARRIER_HELLO_OPERATION,
+      deadlineMs: 1000,
+      mutating: true,
+      payload: { nonce, protocol: RELAY_CARRIER_PROTOCOL_RANGE },
+    })).resolves.toMatchObject({ status: "error", error: { code: "malformed", executionStarted: false } });
+
+    await expect(pluginWithTargets.call("cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: RELAY_CARRIER_HELLO_OPERATION,
+      deadlineMs: 1000,
+      mutating: false,
+      payload: { nonce, protocol: { min: 2, max: 2 } },
+    })).resolves.toMatchObject({ status: "error", error: { code: "version-mismatch", executionStarted: false } });
   });
 });
