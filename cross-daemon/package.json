@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-daemon",
-  "version": "0.11.0-relay.5",
+  "version": "0.11.0-relay.6",
   "description": "Let Paseo agents on different daemons list, message, start and archive each other.",
   "license": "MIT",
   "repository": {
@@ -33,6 +33,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:real-daemon": "PASEO_REAL_DAEMON=1 vitest run server/relay-carrier.real-daemon.integration.test.ts",
+    "test:real-naming": "PASEO_REAL_DAEMON=1 vitest run server/relay-carrier.real-daemon.integration.test.ts -t \"relay naming invariants\"",
+    "test:real-claude": "PASEO_REAL_CLAUDE=1 vitest run server/relay-carrier.real-daemon.integration.test.ts -t \"derived Claude\"",
     "test:real-antigravity": "PASEO_REAL_ANTIGRAVITY=1 vitest run server/relay-carrier.real-daemon.integration.test.ts -t antigravity"
   },
   "devDependencies": {

@@ -184,7 +184,8 @@ say the same:
 ## Agent tools
 
 Every new agent of a supported provider on a daemon with the plugin gets a `cross-daemon` MCP
-server, plus one `relay-<key>` server per selected remote target. Supported providers:
+server, plus one `relay-<slug>-<hash>` server per selected remote target (see
+[Relay server names](#relay-server-names)). Supported providers:
 
 - Claude and Codex, including account providers that extend them: tools are pre-approved.
 - OpenCode and custom ACP providers: tools are injected without pre-approval, because a tool policy
@@ -197,13 +198,50 @@ A provider name that only looks like a supported one gets nothing.
 
 Antigravity also loads its own global MCP config. If that config already defines a server named
 `cross-daemon`, the agent sees two servers with that name, and Antigravity decides which one it
-keeps. `relay-<key>` names do not collide with it.
+keeps. `relay-` names do not collide with it.
 
 An agent keeps the tools it was created with. Agents created before the plugin, or before an
 update that adds a tool, do not see the new tools.
 
 Codex does not pass `PASEO_AGENT_ID` to MCP servers, so a message from a Codex agent cannot say
 which agent sent it, and the receiver cannot reply to it.
+
+
+### Relay server names
+
+A remote target's server is named `relay-<slug>-<h8>`, at most 27 characters:
+
+- `slug` is the target's registration name with every character outside `[A-Za-z0-9_-]` replaced by
+  `_`, cut to 12 characters, with trailing `-` and `_` removed. A target name with none of those
+  characters left gives `relay-<h8>`.
+- `h8` is the first 8 hex digits of the SHA-256 of the target's structured key (peer and target).
+  The target's proxy file is `target-proxy-<first 32 of the same digest>.cjs`, so the server name
+  matches its proxy file. Different peers serving the same target get different names.
+
+For example, `work-item-tracker` on one peer becomes `relay-work-item-tr-f1de8c51`. If two selected
+targets get the same name in one agent, both use 16 hex digits instead. If they still match, the
+first in `remoteTargets` order keeps the name and the other is not injected, with a warning.
+
+Providers build each tool's full name from the server name and the tool name, and cap its length:
+
+| Provider | Full tool name | Limit | Over the limit |
+| --- | --- | --- | --- |
+| Claude | `mcp__<server>__<tool>` | 128 | tool not sent to the model |
+| Codex | `mcp__<server>__<tool>` | 128 | tool renamed by Codex |
+| Antigravity | `mcp_<server>_<tool>` | 64, `[a-zA-Z0-9_-]` only | tool dropped |
+| OpenCode, custom ACP | as Antigravity (not measured) | 64, `[a-zA-Z0-9_-]` only | depends on the model API |
+
+With a 27-character server name, tool names up to 32 characters fit Antigravity and up to 94 fit
+Claude and Codex. When a tool's full name breaks the rule of the agent's provider, the plugin still
+injects it unchanged, and agent creation goes on, but it logs one warning per server, naming the
+target, server, provider, limit and each such tool with its full-name length. Read it with
+`paseo plugin logs cross-daemon`.
+
+If the agent already has an MCP server with a relay server's name, the plugin keeps the agent's
+server, adds no approvals for it, and logs a warning.
+
+Agents created before this naming keep the server names they were created with; their proxy files
+and routing are unchanged.
 
 ## Tools
 

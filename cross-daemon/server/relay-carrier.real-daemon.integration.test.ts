@@ -1,7 +1,7 @@
 import { execFile as execFileCallback, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -28,6 +28,7 @@ import { createTargetHeaderStore } from "./target-header-store.server";
 import { targetManifestVersion } from "./target-registry.server";
 import { remoteTargetKey } from "./remote-target-manifests.server";
 import { targetProxyFileName, waitForToolProxyReady } from "./tool-proxy.server";
+import { relayServerName } from "./relay-server-name.server";
 
 const execFile = promisify(execFileCallback);
 const enabled = process.env.PASEO_REAL_DAEMON === "1";
@@ -846,7 +847,7 @@ describe("real isolated-daemon antigravity injection", () => {
   it.skipIf(antigravitySkipReason !== "")(`antigravity agent calls a relay target through the injected server${antigravitySkipReason ? ` [skipped: ${antigravitySkipReason}]` : ""}`, async (context) => {
     const pair = await startAntigravityPair("tbag-a-", "tbag-b-");
     await requireAntigravity(pair.homeA, context.skip);
-    const serverName = `relay-${pair.key}`;
+    const serverName = relayServerName(pair.key, antigravityTarget);
     const cacheDir = join(homedir(), ".gemini", "antigravity-cli", "mcp", serverName);
     const canary = `CANARY-${randomUUID()}`;
     try {
@@ -894,7 +895,7 @@ describe("real isolated-daemon antigravity injection", () => {
       await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ "claude-tbp5d": { extends: "claude", label: "tbp5d" } }), "--home", homeA]);
     });
     await requireAntigravity(pair.homeA, context.skip);
-    const serverName = `relay-${pair.key}`;
+    const serverName = relayServerName(pair.key, antigravityTarget);
 
     // Created with no prompt, so no model turn runs.
     const account = await createRealAgent(pair.a, pair.homeA, { provider: "claude-tbp5d" });
@@ -924,4 +925,337 @@ describe("real isolated-daemon antigravity injection", () => {
     expect(offConfig.toolPolicy).toBeUndefined();
     for (const id of [account.id, off.id]) await withAgentClient(pair.a, (client) => client.archiveAgent(id)).catch(() => {});
   }, 600_000);
+});
+
+// Relay server naming against a target shaped like a real deployment. Real-daemon tests
+// mirror real target characteristics (name lengths, tool names, reply shapes), not minimal fixtures:
+// the short echo fixture above hid a tool-name budget overflow. PASEO_REAL_DAEMON=1 runs the
+// no-model invariants leg; PASEO_REAL_ANTIGRAVITY=1 and PASEO_REAL_CLAUDE=1 each spend model turns.
+// CROSS_DAEMON_INSTALL_REF selects the plugin commit, so the same legs run against an older release.
+// PASEO_REAL_NAMING_TARGET runs the legs under a deployment's own target name.
+const REAL_SHAPED_TARGET = process.env.PASEO_REAL_NAMING_TARGET || "work-item-tracker";
+const REAL_SHAPED_TOOLS = [
+  "manage_project_config", "manage_plan_documents", "manage_dependencies", "query_dependencies", "get_blocked_items",
+  "create_work_tree", "get_next_status", "get_next_item", "complete_tree", "manage_items", "manage_notes", "advance_item",
+  "query_items", "query_notes", "get_context", "claim_item",
+];
+// A valid 64-character target name: the old server name for it pushes every tool past Claude's 128.
+const LONG_TARGET = `${REAL_SHAPED_TARGET}-${"long-selector-name-".repeat(3)}abcdefghij`.slice(0, 64);
+const WARN_TARGET = `${REAL_SHAPED_TARGET}-warn`;
+const OVERLONG_TOOL = "manage_plan_documents_with_an_intentionally_overlong_name_xy";
+const AGY_INVALID_TOOL = "violates ^[a-zA-Z0-9_-]{1,64}$";
+const claudeEnabled = process.env.PASEO_REAL_CLAUDE === "1";
+const claudeModel = process.env.PASEO_REAL_CLAUDE_MODEL || "haiku";
+const DERIVED_CLAUDE = "claude-tbp5e";
+
+type RecordedCall = { tool: string; args: Record<string, unknown> };
+type ShapedTarget = { name: string; url: string; tools: unknown[]; manifest: string; calls(): RecordedCall[] };
+
+// A realistic reply: MCP text content holding a few KB of JSON.
+function realShapedReply(tool: string, args: Record<string, unknown>): string {
+  const items = Array.from({ length: 12 }, (_, index) => ({
+    id: randomUUID(), title: `Item ${index} for ${tool}`, role: index % 2 ? "queue" : "work", priority: "medium",
+    tags: "relay,naming", summary: "Synthetic work-item-tracker record used to give the reply a realistic size.".repeat(2),
+  }));
+  return JSON.stringify({ success: true, data: { operation: args.operation ?? "list", items, total: items.length } });
+}
+
+async function startShapedTarget(name: string, toolNames: readonly string[]): Promise<ShapedTarget> {
+  const calls: RecordedCall[] = [];
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const httpServer = createHttpServer(async (request, response) => {
+    try {
+      if (request.url !== "/mcp" || request.method !== "POST") { response.writeHead(404).end(); return; }
+      const body = await readBody(request);
+      const sessionId = typeof request.headers["mcp-session-id"] === "string" ? request.headers["mcp-session-id"] : undefined;
+      let transport = sessionId ? sessions.get(sessionId) : undefined;
+      if (!transport) {
+        if (typeof body !== "object" || body === null || (body as { method?: string }).method !== "initialize") { response.writeHead(400).end(); return; }
+        const server = new McpServer({ name: "work-item-tracker", version: "3.0.0" });
+        for (const tool of toolNames) {
+          server.registerTool(tool, {
+            description: `Work item tracker ${tool}`,
+            inputSchema: { operation: z.string().optional(), itemId: z.string().optional(), note: z.string().optional() },
+          }, async (args) => {
+            calls.push({ tool, args: { ...args } });
+            return { content: [{ type: "text", text: realShapedReply(tool, args) }] };
+          });
+        }
+        const created: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => { sessions.set(id, created); } });
+        await server.connect(created);
+        transport = created;
+      }
+      await transport.handleRequest(request, response, body);
+    } catch {
+      if (!response.headersSent) response.writeHead(500).end();
+    }
+  });
+  await new Promise<void>((resolvePromise) => httpServer.listen(0, "127.0.0.1", resolvePromise));
+  const address = httpServer.address();
+  if (!address || typeof address === "string") throw new Error("shaped target did not bind an ephemeral port");
+  targetServers.push({
+    close: async () => {
+      await Promise.all([...sessions.values()].map((transport) => transport.close().catch(() => {})));
+      await new Promise<void>((resolvePromise) => httpServer.close(() => resolvePromise()));
+    },
+  });
+  const url = `http://127.0.0.1:${address.port}/mcp`;
+  const probeTransport = new StreamableHTTPClientTransport(new URL(url));
+  const probe = new Client({ name: "target-probe", version: "1.0.0" });
+  await probe.connect(probeTransport);
+  const tools = (await probe.listTools()).tools;
+  await probeTransport.close();
+  return { name, url, tools, manifest: targetManifestVersion(tools), calls: () => calls.map((call) => ({ ...call })) };
+}
+
+type NamingPair = { homeA: string; a: IsolatedPeer; peerId: string; daemonPid: number; targets: Map<string, ShapedTarget> };
+
+async function startNamingPair(prefix: string, targetSpecs: Array<{ name: string; tools: readonly string[] }>, beforeStartA?: (homeA: string) => Promise<void>): Promise<NamingPair> {
+  const targets = new Map<string, ShapedTarget>();
+  for (const spec of targetSpecs) targets.set(spec.name, await startShapedTarget(spec.name, spec.tools));
+  // Short prefixes keep the plugin's Unix socket path under the macOS limit.
+  const homeA = await mkdtemp(join(tmpdir(), `${prefix}a-`));
+  const homeB = await mkdtemp(join(tmpdir(), `${prefix}b-`));
+  homes.push(homeA, homeB);
+  const portA = await reservePort();
+  const portB = await reservePort();
+  await configure(homeA, portA);
+  await configure(homeB, portB);
+  await beforeStartA?.(homeA);
+  await startDaemon(homeA, portA);
+  const daemonPid = daemons[daemons.length - 1]?.pid ?? 0;
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+  await installCrossDaemon(homeA);
+  await startDaemon(homeB, portB);
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+  await writeTargets(homeB, [...targets.values()].map((target) => ({
+    name: target.name, url: target.url, deadlineMs: 30_000, manifest: { version: target.manifest, tools: target.tools }, enabled: true, headerRefs: {},
+  })));
+  await installCrossDaemon(homeB);
+  const a = await pairing(homeA);
+  const b = await pairing(homeB);
+  const peer = { serverId: b.serverId, name: "target-b", link: b.url };
+  await setRelayEnabled(a, true);
+  await setRelayEnabled(b, true);
+  await invokePlugin(a, "cross-daemon.set-peers", { peers: [peer], answeredServerIds: [peer.serverId] });
+  await setRemoteTargets(a, [...targets.keys()].map((target) => ({ peer: peer.serverId, target })));
+  const cachePath = resolve(homeA, "plugin-data", "cross-daemon", "remote-target-manifests.json");
+  await waitFor(
+    async () => JSON.parse(readFileSync(cachePath, "utf8")) as { entries?: Array<{ target?: string }> },
+    (cache) => [...targets.keys()].every((name) => cache.entries?.some((entry) => entry.target === name)),
+    "warm remote target manifests",
+  );
+  return { homeA, a, peerId: b.serverId, daemonPid, targets };
+}
+
+// The stored server name for one target, found by its proxy file, so it works for any plugin release.
+function storedServerFor(stored: StoredAgentConfig, home: string, key: string): string | undefined {
+  const proxyPath = resolve(home, "plugin-data", "cross-daemon", targetProxyFileName(key));
+  return Object.entries(stored.mcpServers ?? {}).find(([, server]) => server.args?.[0] === proxyPath)?.[0];
+}
+
+async function pluginLogLines(home: string): Promise<string[]> {
+  const raw = await paseo(["plugin", "logs", "cross-daemon", "--home", home, "--json"]);
+  const lines: string[] = [];
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") lines.push(...value.split("\n"));
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (typeof value === "object" && value !== null) Object.values(value).forEach(walk);
+  };
+  walk(JSON.parse(raw));
+  return lines.filter((line) => line.trim() !== "");
+}
+
+// The version the daemon stored with this plugin's settings, wherever under the home it keeps them.
+function storedSettingsVersion(home: string): string {
+  const files = (function walk(directory: string): string[] {
+    return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) return ["plugins", "agents", "node_modules"].includes(entry.name) ? [] : walk(path);
+      return entry.name.endsWith(".json") && statSync(path).size < 1_000_000 ? [path] : [];
+    });
+  })(home);
+  for (const file of files) {
+    const text = readFileSync(file, "utf8");
+    if (!text.includes('"remoteTargets"')) continue;
+    const found = (function search(value: unknown): string | undefined {
+      if (typeof value !== "object" || value === null) return undefined;
+      const record = value as Record<string, unknown>;
+      const values = record.values ?? record.value;
+      if (typeof record.version === "number" && typeof values === "object" && values !== null && "remoteTargets" in values) return String(record.version);
+      for (const child of Object.values(record)) {
+        const hit = search(child);
+        if (hit) return hit;
+      }
+      return undefined;
+    })(JSON.parse(text));
+    if (found) return `${found}@${file.slice(home.length + 1)}`;
+  }
+  return "absent";
+}
+
+const agyRoot = join(homedir(), ".gemini", "antigravity-cli");
+function listDir(path: string): Set<string> {
+  return existsSync(path) ? new Set(readdirSync(path)) : new Set();
+}
+
+// Lines agy logged, since `since`, about invalid tools of the given server.
+function agyInvalidToolLines(sinceMs: number, serverName: string): string[] {
+  const logDir = join(agyRoot, "log");
+  return [...listDir(logDir)]
+    .map((name) => join(logDir, name))
+    .filter((path) => statSync(path).isFile() && statSync(path).mtimeMs >= sinceMs)
+    .flatMap((path) => readFileSync(path, "utf8").split("\n"))
+    .filter((line) => line.includes(AGY_INVALID_TOOL) && line.includes(`mcp_${serverName}_`));
+}
+
+// Remove only the relay cache directories agy wrote for this run's servers; report every new one.
+function cleanAgyCache(before: Set<string>, serverNames: string[]): void {
+  const mcpDir = join(agyRoot, "mcp");
+  const created = [...listDir(mcpDir)].filter((name) => !before.has(name));
+  const removed = created.filter((name) => serverNames.includes(name) && /^relay-[A-Za-z0-9_-]+$/.test(name));
+  for (const name of removed) rmSync(join(mcpDir, name), { recursive: true, force: true });
+  console.log(`REAL_NAMING_AGY_CACHE created=${JSON.stringify(created)} removed=${JSON.stringify(removed)}`);
+}
+
+describe("real isolated-daemon relay naming", () => {
+  it.skipIf(!enabled)("relay naming invariants: manifests, proxy file, settings version, switch-off and derived-claude grants", async () => {
+    const pair = await startNamingPair("tbn-i", [{ name: REAL_SHAPED_TARGET, tools: REAL_SHAPED_TOOLS }], async (homeA) => {
+      await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ [DERIVED_CLAUDE]: { extends: "claude", label: "tbp5e" } }), "--home", homeA]);
+    });
+    const target = pair.targets.get(REAL_SHAPED_TARGET)!;
+    const key = remoteTargetKey(pair.peerId, REAL_SHAPED_TARGET);
+    const stateDir = resolve(pair.homeA, "plugin-data", "cross-daemon");
+    const manifests = JSON.parse(readFileSync(join(stateDir, "remote-target-manifests.json"), "utf8")) as unknown;
+    expect(manifests).toEqual({ version: 1, entries: [{ key, peer: pair.peerId, target: REAL_SHAPED_TARGET, manifest: { version: target.manifest, tools: target.tools } }] });
+
+    // Created with no prompt, so no model turn runs.
+    const agent = await createRealAgent(pair.a, pair.homeA, { provider: DERIVED_CLAUDE });
+    const stored = await storedAgentConfig(pair.homeA, agent.id);
+    const serverName = storedServerFor(stored, pair.homeA, key);
+    const proxyPath = join(stateDir, targetProxyFileName(key));
+    const proxySource = readFileSync(proxyPath, "utf8");
+    const normalizedProxy = proxySource.split(key).join("<KEY>").split(stateDir).join("<STATE>").split(target.manifest).join("<MANIFEST>");
+    const grants = (stored.toolPolicy?.preapproved ?? []).filter((grant) => grant.server === serverName);
+    const settingsVersion = storedSettingsVersion(pair.homeA);
+    await setRelayEnabled(pair.a, false);
+    const off = await createRealAgent(pair.a, pair.homeA, { provider: DERIVED_CLAUDE });
+    const offConfig = await storedAgentConfig(pair.homeA, off.id);
+    const offRelay = Object.keys(offConfig.mcpServers ?? {}).filter((name) => name.startsWith("relay-"));
+    const manifestSha = createHash("sha256").update(JSON.stringify(manifests).split(pair.peerId).join("<PEER>").split(key).join("<KEY>")).digest("hex");
+    const proxySha = createHash("sha256").update(normalizedProxy).digest("hex");
+    console.log(`REAL_NAMING_INVARIANTS server=${serverName} serverLength=${serverName?.length} proxyFile=${targetProxyFileName(key) === proxyPath.split("/").at(-1)} proxyArgs=${stored.mcpServers?.[serverName ?? ""]?.args?.[0] === proxyPath} grants=${grants.length} manifestSha=${manifestSha} proxySha=${proxySha} settingsVersion=${settingsVersion} switchOffRelay=${offRelay.length}`);
+    for (const id of [agent.id, off.id]) await withAgentClient(pair.a, (client) => client.archiveAgent(id)).catch(() => {});
+    expect(serverName).toBeDefined();
+    expect(grants.map((grant) => grant.tool)).toEqual(REAL_SHAPED_TOOLS);
+    expect(proxySource).toContain(`"target":"${key}"`);
+    expect(proxySource).toContain(`"expectedManifest":"${target.manifest}"`);
+    expect(offRelay).toEqual([]);
+    expect(settingsVersion.split("@")[0]).toBe("4");
+  }, 600_000);
+
+  it.skipIf(antigravitySkipReason !== "")(`relay naming: antigravity calls a realistic target tool and the plugin warns about an overlong one${antigravitySkipReason ? ` [skipped: ${antigravitySkipReason}]` : ""}`, async (context) => {
+    const pair = await startNamingPair("tbn-g", [
+      { name: REAL_SHAPED_TARGET, tools: REAL_SHAPED_TOOLS },
+      { name: WARN_TARGET, tools: ["manage_plan_documents", OVERLONG_TOOL] },
+    ], async (homeA) => {
+      await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ [DERIVED_CLAUDE]: { extends: "claude", label: "tbp5e" } }), "--home", homeA]);
+    });
+    await requireAntigravity(pair.homeA, context.skip);
+    const key = remoteTargetKey(pair.peerId, REAL_SHAPED_TARGET);
+    const target = pair.targets.get(REAL_SHAPED_TARGET)!;
+    const cacheBefore = listDir(join(agyRoot, "mcp"));
+    const serverNames: string[] = [];
+    const startedAt = Date.now();
+    const canary = `CANARY-${randomUUID()}`;
+    try {
+      const logsBefore = (await pluginLogLines(pair.homeA)).length;
+      const agent = await createRealAgent(pair.a, pair.homeA, { provider: "antigravity", modeId: "full-access", model: antigravityModel, thinkingOptionId: "low" });
+      const stored = await storedAgentConfig(pair.homeA, agent.id);
+      serverNames.push(...Object.keys(stored.mcpServers ?? {}).filter((name) => name.startsWith("relay-")));
+      const serverName = storedServerFor(stored, pair.homeA, key) ?? "absent";
+      const agyWarnings = (await pluginLogLines(pair.homeA)).slice(logsBefore).filter((line) => line.includes("tool-name limit"));
+      const prompt = [
+        "List the names of the MCP servers and tools you have.",
+        `Then call the tool manage_plan_documents on the MCP server ${serverName} exactly once with arguments {"operation": "list", "note": "${canary}"},`,
+        "or reply NOT FOUND if that server or tool is absent.",
+        "Call no other tool. Do not read files or run commands.",
+      ].join(" ");
+      const finish = await withAgentClient(pair.a, async (client) => {
+        await client.sendAgentMessage(agent.id, prompt);
+        return client.waitForFinish(agent.id, 240_000);
+      });
+      const canaryCalls = target.calls().filter((call) => String(call.args.note ?? "").startsWith("CANARY-"));
+      const invalid = agyInvalidToolLines(startedAt, serverName);
+      const proxyPath = resolve(pair.homeA, "plugin-data", "cross-daemon", targetProxyFileName(key));
+      const proxyPinsManifest = readFileSync(proxyPath, "utf8").includes(`"expectedManifest":"${target.manifest}"`);
+      const logsBeforeClaude = (await pluginLogLines(pair.homeA)).length;
+      const claudeAgent = await createRealAgent(pair.a, pair.homeA, { provider: DERIVED_CLAUDE });
+      const claudeWarnings = (await pluginLogLines(pair.homeA)).slice(logsBeforeClaude).filter((line) => line.includes("tool-name limit"));
+      console.log(`REAL_NAMING_ANTIGRAVITY_SUMMARY model=${antigravityModel} server=${serverName} serverLength=${serverName.length} proxyArgs=${stored.mcpServers?.[serverName]?.args?.[0] === proxyPath} toolPolicy=${stored.toolPolicy ? "present" : "absent"} finish=${finish.status} canaryCalls=${JSON.stringify(canaryCalls.map((call) => `${call.tool}:${call.args.note === canary}`))} agyInvalidLines=${invalid.length} proxyPinsManifest=${proxyPinsManifest} antigravityWarnings=${agyWarnings.length} claudeWarnings=${claudeWarnings.length}`);
+      if (invalid[0]) console.log(`REAL_NAMING_AGY_INVALID ${JSON.stringify(invalid[0].slice(0, 400))}`);
+      for (const line of agyWarnings) console.log(`REAL_NAMING_PLUGIN_WARNING ${JSON.stringify(line.slice(0, 400))}`);
+      console.log(`REAL_NAMING_ANTIGRAVITY_REPLY ${JSON.stringify((finish.lastMessage ?? "").slice(0, 600))}`);
+      for (const id of [agent.id, claudeAgent.id]) await withAgentClient(pair.a, (client) => client.archiveAgent(id)).catch(() => {});
+      expect(stored.toolPolicy).toBeUndefined();
+      expect(stored.mcpServers?.[serverName]).toEqual({ type: "stdio", command: expect.any(String), args: [proxyPath], env: { ELECTRON_RUN_AS_NODE: "1" } });
+      expect(finish.status).toBe("idle");
+      expect(invalid).toEqual([]);
+      expect(canaryCalls.map((call) => [call.tool, call.args.note])).toEqual([["manage_plan_documents", canary]]);
+      expect(proxyPinsManifest).toBe(true);
+      expect(agyWarnings).toHaveLength(1);
+      expect(agyWarnings[0]).toContain(`remote target ${WARN_TARGET} `);
+      expect(agyWarnings[0]).toContain(`${OVERLONG_TOOL}=`);
+      expect(agyWarnings[0]).toContain("antigravity tool-name limit 64");
+      expect(claudeWarnings).toEqual([]);
+    } finally {
+      cleanAgyCache(cacheBefore, serverNames);
+    }
+  }, 600_000);
+
+  it.skipIf(!claudeEnabled)(`relay naming: a derived Claude provider calls realistic target tools at real-length and 64-character target names${claudeEnabled ? "" : " [skipped: set PASEO_REAL_CLAUDE=1 to run]"}`, async () => {
+    const pair = await startNamingPair("tbn-c", [
+      { name: REAL_SHAPED_TARGET, tools: REAL_SHAPED_TOOLS },
+      { name: LONG_TARGET, tools: REAL_SHAPED_TOOLS },
+    ], async (homeA) => {
+      await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ [DERIVED_CLAUDE]: { extends: "claude", label: "tbp5e" } }), "--home", homeA]);
+    });
+    expect(LONG_TARGET).toHaveLength(64);
+    const results: Record<string, unknown> = {};
+    for (const name of [REAL_SHAPED_TARGET, LONG_TARGET]) {
+      const key = remoteTargetKey(pair.peerId, name);
+      const target = pair.targets.get(name)!;
+      const canary = `CANARY-${randomUUID()}`;
+      const agent = await createRealAgent(pair.a, pair.homeA, { provider: DERIVED_CLAUDE, model: claudeModel });
+      const stored = await storedAgentConfig(pair.homeA, agent.id);
+      const serverName = storedServerFor(stored, pair.homeA, key) ?? "absent";
+      const grants = (stored.toolPolicy?.preapproved ?? []).filter((grant) => grant.server === serverName).length;
+      const prompt = [
+        `Call the tool manage_project_config on the MCP server ${serverName} exactly once with arguments {"operation": "list", "note": "${canary}"},`,
+        "or reply NOT FOUND if that server or tool is absent. Call no other tool. Do not read files or run commands.",
+      ].join(" ");
+      let finishStatus = "not-run";
+      let reply = "";
+      try {
+        const finish = await withAgentClient(pair.a, async (client) => {
+          await client.sendAgentMessage(agent.id, prompt);
+          return client.waitForFinish(agent.id, 240_000);
+        });
+        finishStatus = finish.status;
+        reply = finish.lastMessage ?? "";
+      } catch (error) {
+        finishStatus = `error:${String(error).slice(0, 300)}`;
+      }
+      const calls = target.calls().filter((call) => call.args.note === canary).map((call) => call.tool);
+      const composed = 5 + serverName.length + 2 + "manage_project_config".length;
+      results[name === REAL_SHAPED_TARGET ? "real" : "long64"] = { serverName, serverLength: serverName.length, composed, grants, finishStatus, calls };
+      console.log(`REAL_NAMING_CLAUDE_SUMMARY target=${name === REAL_SHAPED_TARGET ? "real" : "long64"} model=${claudeModel} server=${serverName} serverLength=${serverName.length} composed=${composed} grants=${grants} finish=${finishStatus} calls=${JSON.stringify(calls)}`);
+      console.log(`REAL_NAMING_CLAUDE_REPLY ${JSON.stringify(reply.slice(0, 400))}`);
+      await withAgentClient(pair.a, (client) => client.archiveAgent(agent.id)).catch(() => {});
+    }
+    expect(results).toMatchObject({
+      real: { grants: 16, finishStatus: "idle", calls: ["manage_project_config"] },
+      long64: { grants: 16, finishStatus: "idle", calls: ["manage_project_config"] },
+    });
+  }, 900_000);
 });

@@ -13,7 +13,8 @@ import {
   setPeers,
   type CrossDaemonSettings,
 } from "../shared/cross-daemon.shared";
-import { withCrossDaemonTools, type ProviderMetadata } from "./agent-injection.server";
+import { withCrossDaemonTools, type InjectedTargetServer, type ProviderMetadata } from "./agent-injection.server";
+import { assignRelayServerNames } from "./relay-server-name.server";
 import { createAgentLifecycle } from "./agent-lifecycle.server";
 import type { PaseoCli } from "./paseo-cli.server";
 import { createMessenger, startDeliveryWorker } from "./messenger.server";
@@ -488,9 +489,15 @@ export function registerCrossDaemon(
   const prepareAgentRequest = async (request: PluginBeforeRequests["agent.create"], providerMetadata: ProviderMetadata = {}): Promise<PluginBeforeRequests["agent.create"]> => {
     try {
       const { launch, toolNames, targetProxy } = await toolServer;
-      const targetServers = [] as { name: string; command: string; proxyPath: string; tools: readonly unknown[] }[];
+      const targetServers: InjectedTargetServer[] = [];
       const manifests = await refreshRemoteTargets();
+      const { names, skipped } = assignRelayServerNames(manifests);
+      for (const { entry, serverName } of skipped) {
+        console.warn(`cross-daemon: remote target ${entry.target} was not injected: its server name ${serverName} matches another remote target's`);
+      }
       for (const entry of manifests) {
+        const serverName = names.get(entry.key);
+        if (!serverName) continue;
         try {
           const proxyPath = targetProxy(entry.key, entry.manifest.tools, entry.manifest.version);
           if (!isToolProxyReady(proxyPath)) {
@@ -498,7 +505,8 @@ export function registerCrossDaemon(
             continue;
           }
           targetServers.push({
-            name: entry.key,
+            serverName,
+            target: entry.target,
             command: launch.command,
             proxyPath,
             tools: entry.manifest.tools,
