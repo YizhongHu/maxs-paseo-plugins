@@ -890,7 +890,8 @@ describe("real isolated-daemon antigravity injection", () => {
 
   it.skipIf(antigravitySkipReason !== "")(`antigravity regression legs: tool policy refused, switch off, account provider${antigravitySkipReason ? ` [skipped: ${antigravitySkipReason}]` : ""}`, async (context) => {
     const pair = await startAntigravityPair("tbag-c-", "tbag-d-", async (homeA) => {
-      await paseo(["daemon", "config", "set", "agents.providers.claude-tbp5d", JSON.stringify({ extends: "claude", label: "tbp5d" }), "--home", homeA]);
+      // A fresh home has no provider entries, so replacing the whole map adds only this one.
+      await paseo(["daemon", "config", "set", "agents.providers", JSON.stringify({ "claude-tbp5d": { extends: "claude", label: "tbp5d" } }), "--home", homeA]);
     });
     await requireAntigravity(pair.homeA, context.skip);
     const serverName = `relay-${pair.key}`;
