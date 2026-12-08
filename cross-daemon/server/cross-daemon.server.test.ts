@@ -13,10 +13,23 @@ import {
   RELAY_CARRIER_MAX_RESPONSE_BYTES,
   RELAY_CARRIER_PROTOCOL_RANGE,
   RELAY_CARRIER_PROTOCOL_VERSION,
+  RELAY_COMPATIBILITY,
+  relayCarrierHelloRequestSchema,
+  type RelayCompatibility,
 } from "../shared/relay-carrier.shared";
 import { TARGET_REGISTRY_MAX_RESPONSE_BYTES, targetRegistrationConfigSchema, type TargetRegistrationConfig } from "../shared/target-registry.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
-import { createHostDaemonClient, createRelayCarrier, handleRelayCarrierRequest, RelayCarrierError, selfTestPeer, type RelayCarrierHandler, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import {
+  createHostDaemonClient,
+  createRelayCarrier,
+  createRelayCompatibilityCache,
+  handleRelayCarrierRequest,
+  RelayCarrierError,
+  selfTestPeer,
+  type RelayCarrierClientFactory,
+  type RelayCarrierHandler,
+  type RelayCarrierHostProbe,
+} from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 import { createPasswordSealer } from "./password-sealer.server";
 import { createTargetHeaderStore } from "./target-header-store.server";
@@ -46,7 +59,11 @@ const on = ready({ enabled: true });
 const off = ready({ enabled: false }, "r2");
 const invalid: State = { status: "invalid", revision: "r3", error: "schema version 9 is newer" };
 type RelayTestOptions = {
-  daemonVersion?: string;
+  daemonVersion?: string | null;
+  compatibility?: RelayCompatibility;
+  hostProbe?: RelayCarrierHostProbe;
+  clientFactory?: RelayCarrierClientFactory;
+  helloCacheTtlMs?: number;
   relayHandler?: RelayCarrierHandler;
   remoteTargetClient?: RemoteTargetClient;
   /** Replaces the daemon config read seen by the agent.create hook only. */
@@ -131,10 +148,18 @@ function startPlugin(
       },
       runLocal: async () => "[]",
     },
-    ownDaemon: async () => ({ name: "tower", serverId: "srv_tower", version: relayOptions.daemonVersion ?? "0.19.1" }),
+    ownDaemon: async () => ({
+      name: "tower",
+      serverId: "srv_tower",
+      version: ("daemonVersion" in relayOptions ? relayOptions.daemonVersion : "0.19.1") ?? undefined,
+    }),
     ...(targetExecutor ? { targetExecutor } : {}),
     relayHandler: relayOptions.relayHandler,
     remoteTargetClient: relayOptions.remoteTargetClient,
+    compatibility: relayOptions.compatibility,
+    hostProbe: relayOptions.hostProbe,
+    clientFactory: relayOptions.clientFactory,
+    helloCacheTtlMs: relayOptions.helloCacheTtlMs,
     ...(targetRegistry ? { targetRegistry } : {}),
   });
   stops.push(async () => {
@@ -551,34 +576,26 @@ describe("registered relay carrier handler", () => {
     relayHandler,
   });
 
-  const registerWithPinnedVersions = async (clientSdkVersion: string | null, daemonVersion: string | null) => {
-    vi.resetModules();
-    vi.doMock("./relay-carrier.server", async () => {
-      const actual = await vi.importActual<typeof import("./relay-carrier.server")>("./relay-carrier.server");
-      return {
-        ...actual,
-        assertLocalRelayCarrierVersion: () => actual.assertLocalRelayCarrierVersion({ clientSdkVersion, daemonVersion }),
-      };
-    });
-    try {
-      return (await import("./cross-daemon.server")).registerCrossDaemon;
-    } finally {
-      vi.doUnmock("./relay-carrier.server");
-    }
-  };
-
   it.each([
-    ["mismatched client SDK", "0.18.1", "0.19.1"],
-    ["unknown client SDK", null, "0.19.1"],
-    ["mismatched daemon", "0.19.1", "0.18.1"],
-    ["unknown daemon", "0.19.1", null],
-  ])("fails closed for a registered receiver with a $0 version", async (_label, clientSdkVersion, daemonVersion) => {
-    const register = await registerWithPinnedVersions(clientSdkVersion, daemonVersion);
+    ["below-minimum daemon", { daemonVersion: "0.18.1" }],
+    ["unknown daemon", { daemonVersion: null }],
+    ["unparseable daemon", { daemonVersion: "not-a-version" }],
+    ["host lacking invokePluginRpc", { daemonVersion: "0.19.1", hostProbe: () => ({ missingExport: "invokePluginRpc" }) }],
+    ["allow-list unlisted daemon", { daemonVersion: "0.20.2", compatibility: { ...RELAY_COMPATIBILITY, policy: "allow-list" as const, verifiedPaseoVersions: ["0.19.1"] } }],
+  ])("fails closed for a registered receiver with a %s", async (_label, options) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const handler = vi.fn(async () => "unexpected");
-    const plugin = startRelayPlugin(handler, register);
+    const plugin = startPlugin(on, [], undefined, true, testDaemonKey, undefined, registerCrossDaemon, {
+      ...options,
+      relayHandler: handler,
+    });
     await expect(plugin.call("cross-daemon.relay", request())).resolves.toMatchObject({
       status: "error",
-      error: { code: "version-mismatch" },
+      error: {
+        code: "version-mismatch",
+        message: "relay carrier compatibility check failed",
+        executionStarted: false,
+      },
     });
     expect(handler).not.toHaveBeenCalled();
   });
@@ -629,7 +646,6 @@ describe("registered relay carrier handler", () => {
       throw new Error("adapter import failed");
     });
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.19.1",
       daemonVersion: "0.19.1",
       clientFactory: { create: () => adapter },
       log: () => {},
@@ -678,16 +694,18 @@ describe("registered relay carrier handler", () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 150));
         },
         close: async () => {},
-        getLastServerInfoMessage: () => ({ version: "0.19.1" }),
+        getLastServerInfoMessage: () => ({ serverId: relayPeer.serverId, version: "0.19.1", features: { plugins: true } }),
         invokePluginRpc: async (_pluginId, _method, input) => {
           wrapperCalls += 1;
           return receiver.call("cross-daemon.relay", { ...(input as Record<string, unknown>), deadlineMs: 50 });
         },
       }),
     };
+    const cache = createRelayCompatibilityCache();
+    cache.setPass(JSON.stringify([relayPeer.serverId, "0.19.1", "0.19.1", CROSS_DAEMON_PLUGIN_VERSION, relayPeer.link]), relayPeer.serverId);
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.19.1",
       daemonVersion: "0.19.1",
+      compatibilityCache: cache,
       timeoutMs: 300,
       clientFactory,
       log: () => {},
@@ -1069,12 +1087,14 @@ describe("registered target configuration through the production RPC entrypoint"
     let dispatched = 0;
     let releaseReceiver!: () => void;
     const receiverRelease = new Promise<void>((resolve) => { releaseReceiver = resolve; });
+    const cache = createRelayCompatibilityCache();
+    cache.setPass(JSON.stringify([carrierPeer.serverId, "0.19.1", "0.19.1", CROSS_DAEMON_PLUGIN_VERSION, carrierPeer.link]), carrierPeer.serverId);
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
+      daemonVersion: "0.19.1", compatibilityCache: cache, log: () => {},
       clientFactory: { create: () => ({
         connect: async () => {},
         close: async () => {},
-        getLastServerInfoMessage: () => ({ version: "0.19.1" }),
+        getLastServerInfoMessage: () => ({ serverId: carrierPeer.serverId, version: "0.19.1", features: { plugins: true } }),
         invokePluginRpc: async (_plugin, _method, input) => {
           dispatched += 1;
           const response = await handleRelayCarrierRequest(input, async (request) => {
@@ -1514,14 +1534,13 @@ describe("registered target configuration through the production RPC entrypoint"
       const result = await selfTestPeer(
         { serverId: "srv_tower", name: "tower", link: "https://relay.test/tower" },
         {
-          clientSdkVersion: "0.19.1",
           daemonVersion: "0.19.1",
           log: () => {},
           clientFactory: {
             create: () => ({
               connect: async () => {},
               close: async () => {},
-              getLastServerInfoMessage: () => ({ serverId: "srv_tower", version: "0.19.1" }),
+              getLastServerInfoMessage: () => ({ serverId: "srv_tower", version: "0.19.1", features: { plugins: true } }),
               invokePluginRpc: async (_pluginId, _method, input) => plugin.call("cross-daemon.relay", input),
             }),
           },
@@ -1575,5 +1594,75 @@ describe("registered target configuration through the production RPC entrypoint"
       mutating: false,
       payload: { nonce, protocol: { min: 2, max: 2 } },
     })).resolves.toMatchObject({ status: "error", error: { code: "version-mismatch", executionStarted: false } });
+  });
+
+  // S1 non-blocking #3: broken or malformed targets.json must not prevent carrier.hello from succeeding.
+  it("answers carrier.hello even when targets.json is malformed or unreadable", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const brokenRegistry = createTargetRegistry();
+    const plugin = startPlugin(on, [], undefined, true, testDaemonKey, createTargetExecutor({ registry: brokenRegistry }), registerCrossDaemon, {}, brokenRegistry, (stateDir) => {
+      writeFileSync(join(stateDir, TARGET_CONFIG_FILE), "{ not-valid-json");
+    });
+    const nonce = "0123456789abcdef0123456789abcdef";
+    await expect(plugin.call("cross-daemon.relay", {
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      operation: RELAY_CARRIER_HELLO_OPERATION,
+      deadlineMs: 1000,
+      mutating: false,
+      payload: { nonce, protocol: RELAY_CARRIER_PROTOCOL_RANGE },
+    })).resolves.toMatchObject({
+      status: "ok",
+      payload: {
+        nonce,
+        serverId: "srv_tower",
+        paseo: "0.19.1",
+        operations: [RELAY_CARRIER_HELLO_OPERATION, "mcp.tools/list", "mcp.tools/call"],
+      },
+    });
+  });
+
+  it("runs startup carrier.hello for remoteTargets peers and clears cache on plugin reload", async () => {
+    const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+    const manifest = targetManifestVersion(tools);
+    const offer = Buffer.from(JSON.stringify({ v: 2, serverId: "srv_remote", daemonPublicKeyB64: "key", relay: { endpoint: "relay.test:443", useTls: false } })).toString("base64url");
+    const peerEntry: Peer = { serverId: "srv_remote", name: "remote", link: `https://app.paseo.sh/#offer=${offer}` };
+    let helloCount = 0;
+    let listCount = 0;
+    const factory: RelayCarrierClientFactory = {
+      create: () => ({
+        connect: async () => {},
+        close: async () => {},
+        getLastServerInfoMessage: () => ({ serverId: peerEntry.serverId, version: "0.20.2", features: { plugins: true } }),
+        invokePluginRpc: async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+          if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+            helloCount += 1;
+            const req = relayCarrierHelloRequestSchema.parse(request.payload);
+            return {
+              nonce: req.nonce,
+              serverId: peerEntry.serverId,
+              protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+              plugin: CROSS_DAEMON_PLUGIN_VERSION,
+              paseo: "0.20.2",
+              operations: [RELAY_CARRIER_HELLO_OPERATION, "mcp.tools/list", "mcp.tools/call"],
+            };
+          }
+          listCount += 1;
+          return { manifest, result: { tools } };
+        }),
+      }),
+    };
+
+    const sharedStateDir = makeTempDir("cd-reload-");
+    writeFileSync(join(sharedStateDir, "peers.json"), JSON.stringify([peerEntry]));
+    const first = startPlugin(ready({ enabled: true, remoteTargets: [{ peer: peerEntry.serverId, target: "example-target" }] }), [peerEntry], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, { clientFactory: factory });
+    await vi.waitFor(() => expect(helloCount).toBe(1));
+    await first.createAgent({ provider: "claude", cwd: "/repo" });
+    expect(helloCount).toBe(1);
+    expect(listCount).toBeGreaterThanOrEqual(1);
+
+    // Reloading the plugin starts with a fresh session cache and runs carrier.hello again.
+    const second = startPlugin(ready({ enabled: true, remoteTargets: [{ peer: peerEntry.serverId, target: "example-target" }] }), [peerEntry], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, { clientFactory: factory });
+    await vi.waitFor(() => expect(helloCount).toBe(2));
   });
 });

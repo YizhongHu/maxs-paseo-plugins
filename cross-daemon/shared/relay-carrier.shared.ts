@@ -4,13 +4,80 @@ import { peerSchema } from "./cross-daemon.shared";
 import compatibilityJson from "./relay-compatibility.json";
 import { targetCallRequestSchema, targetListRequestSchema } from "./target-registry.shared";
 
-export const CROSS_DAEMON_PLUGIN_VERSION = "0.11.0-relay.7" as const;
+export const CROSS_DAEMON_PLUGIN_VERSION = "0.11.0-relay.8" as const;
 export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
 // Four MiB payloads pass with headroom; the eight MiB measurement remains the typed boundary case.
 export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 64 * 1024;
 export const RELAY_CARRIER_OVERSIZE_HINT = "reply too large: page or filter (keys/limit/includeBody=false)";
 // Keep the receiver timer well below Node's signed 32-bit setTimeout limit.
 export const RELAY_CARRIER_MAX_DEADLINE_MS = 120_000;
+
+// Envelope v1 wire literal, intentionally decoupled from carrierProtocol.max for future protocol negotiation.
+export const RELAY_CARRIER_PROTOCOL_VERSION = 1 as const;
+
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+export function parseSemver(version: string): ParsedSemver | null {
+  const match = SEMVER_RE.exec(version);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  return {
+    major,
+    minor,
+    patch,
+    prerelease: match[4] ? match[4].split(".") : [],
+  };
+}
+
+function comparePrereleaseIdentifier(a: string, b: string): number {
+  const aNumeric = /^(0|[1-9]\d*)$/.test(a);
+  const bNumeric = /^(0|[1-9]\d*)$/.test(b);
+  if (aNumeric && bNumeric) return Number(a) - Number(b);
+  if (aNumeric) return -1;
+  if (bNumeric) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= a.prerelease.length) return -1;
+    if (i >= b.prerelease.length) return 1;
+    const diff = comparePrereleaseIdentifier(a.prerelease[i], b.prerelease[i]);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function compareVersions(a: string, b: string): number | null {
+  const parsedA = parseSemver(a);
+  const parsedB = parseSemver(b);
+  if (!parsedA || !parsedB) return null;
+  return compareSemver(parsedA, parsedB);
+}
+
+export function isVersionAtLeast(version: string, minVersion: string): boolean {
+  const diff = compareVersions(version, minVersion);
+  return diff !== null && diff >= 0;
+}
+
+const semverStringSchema = z.string().min(1).refine((value) => parseSemver(value) !== null, "version must be valid x.y.z semver");
 
 export const relayCarrierProtocolRangeSchema = z.object({
   min: z.number().int().positive(),
@@ -24,8 +91,8 @@ export type RelayCompatibilityPolicy = z.infer<typeof relayCompatibilityPolicySc
 export const relayCompatibilitySchema = z.object({
   schema: z.literal(1),
   policy: relayCompatibilityPolicySchema,
-  minPaseoVersion: z.string().min(1),
-  verifiedPaseoVersions: z.array(z.string().min(1)).min(1),
+  minPaseoVersion: semverStringSchema,
+  verifiedPaseoVersions: z.array(semverStringSchema).min(1),
   carrierProtocol: relayCarrierProtocolRangeSchema,
   selfTest: z.object({
     operation: z.literal("carrier.hello"),
@@ -44,19 +111,49 @@ export type RelayCompatibility = z.infer<typeof relayCompatibilitySchema>;
 
 export const RELAY_COMPATIBILITY: RelayCompatibility = relayCompatibilitySchema.parse(compatibilityJson);
 
-function soleVerifiedExactVersion(compatibility: RelayCompatibility): string {
-  if (compatibility.policy !== "exact" || compatibility.verifiedPaseoVersions.length !== 1) {
-    throw new Error('exact relay carrier pin requires policy="exact" with a single verifiedPaseoVersions entry');
-  }
-  return compatibility.verifiedPaseoVersions[0];
-}
-
-export const RELAY_CARRIER_PROTOCOL_VERSION = RELAY_COMPATIBILITY.carrierProtocol.max as 1;
-export const RELAY_CARRIER_CLIENT_VERSION = soleVerifiedExactVersion(RELAY_COMPATIBILITY);
-export const RELAY_CARRIER_DAEMON_VERSION = soleVerifiedExactVersion(RELAY_COMPATIBILITY);
 export const RELAY_CARRIER_PROTOCOL_RANGE = RELAY_COMPATIBILITY.carrierProtocol;
 export const RELAY_CARRIER_HELLO_OPERATION = RELAY_COMPATIBILITY.selfTest.operation;
 export const RELAY_CARRIER_HELLO_DEADLINE_MS = RELAY_COMPATIBILITY.selfTest.deadlineMs;
+
+export type PaseoVersionEvaluation =
+  | { ok: true; version: string; warnUnverified: boolean }
+  | { ok: false; reason: string };
+
+export function evaluatePaseoVersion(
+  version: string | null | undefined,
+  who: "this daemon" | { peerName: string },
+  compatibility: RelayCompatibility = RELAY_COMPATIBILITY,
+): PaseoVersionEvaluation {
+  if (typeof version !== "string" || parseSemver(version) === null) {
+    return {
+      ok: false,
+      reason: who === "this daemon"
+        ? "this daemon's Paseo version is unknown"
+        : `peer ${who.peerName} did not report its Paseo version`,
+    };
+  }
+  if (!isVersionAtLeast(version, compatibility.minPaseoVersion)) {
+    return {
+      ok: false,
+      reason: who === "this daemon"
+        ? `this daemon runs Paseo ${version}, older than the minimum ${compatibility.minPaseoVersion}`
+        : `peer ${who.peerName} runs Paseo ${version}, older than the minimum ${compatibility.minPaseoVersion}`,
+    };
+  }
+  const verified = compatibility.verifiedPaseoVersions.includes(version);
+  if ((compatibility.policy === "allow-list" || compatibility.policy === "exact") && !verified) {
+    const target = who === "this daemon" ? "this daemon" : `peer ${who.peerName}`;
+    return {
+      ok: false,
+      reason: `Paseo ${version} on ${target} is not on the verified list (${compatibility.verifiedPaseoVersions.join(", ")})`,
+    };
+  }
+  return {
+    ok: true,
+    version,
+    warnUnverified: compatibility.policy === "capability" && !verified,
+  };
+}
 
 export function hasCarrierProtocolOverlap(a: RelayCarrierProtocolRange, b: RelayCarrierProtocolRange): boolean {
   return Math.max(a.min, b.min) <= Math.min(a.max, b.max);
@@ -165,8 +262,8 @@ export const relayCarrierTestTargetTrigger = defineRpc({
   input: z.object({
     peer: peerSchema,
     request: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("tools/list"), request: targetListRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled"]) }) }),
-      z.object({ kind: z.literal("tools/call"), request: targetCallRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled"]) }) }),
+      z.object({ kind: z.literal("tools/list"), request: targetListRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled", "work-item-tracker"]) }) }),
+      z.object({ kind: z.literal("tools/call"), request: targetCallRequestSchema.extend({ target: z.enum(["test-alpha", "test-beta", "test-disabled", "work-item-tracker"]) }) }),
     ]),
   }).strict(),
   output: z.unknown(),

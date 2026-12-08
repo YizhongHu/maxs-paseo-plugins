@@ -29,12 +29,24 @@ import { installTargetProxy, installToolProxy, isToolProxyReady } from "./tool-p
 import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { parseHostConnectionOffer } from "./host-runtime.server";
-import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, selfTestPeer, type RelayCarrierHandler } from "./relay-carrier.server";
+import {
+  assertLocalRelayCarrierCompatibility,
+  createPeerDaemonClient,
+  createRelayCarrier,
+  createRelayCompatibilityCache,
+  handleRelayCarrierRequest,
+  relayCarrierErrorReply,
+  RelayCarrierError,
+  type RelayCarrierClientFactory,
+  type RelayCarrierHandler,
+  type RelayCarrierHostProbe,
+} from "./relay-carrier.server";
 import {
   CROSS_DAEMON_PLUGIN_VERSION,
   hasCarrierProtocolOverlap,
   RELAY_CARRIER_HELLO_OPERATION,
   RELAY_CARRIER_PROTOCOL_RANGE,
+  RELAY_COMPATIBILITY,
   relayCarrierHelloRequestSchema,
   relayCarrierRpc,
   relayCarrierTestHelloTrigger,
@@ -42,8 +54,8 @@ import {
   relayCarrierTestTargetTrigger,
   relayCarrierTestTrigger,
   type RelayCarrierHelloReply,
+  type RelayCompatibility,
 } from "../shared/relay-carrier.shared";
-import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { targetManifestSchema, targetResponseSchema } from "../shared/target-registry.shared";
 import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
@@ -84,6 +96,10 @@ interface CrossDaemonDependencies {
   targetRegistry?: TargetRegistry;
   remoteTargetClient?: RemoteTargetClient;
   pluginVersion?: string;
+  compatibility?: RelayCompatibility;
+  hostProbe?: RelayCarrierHostProbe;
+  clientFactory?: RelayCarrierClientFactory;
+  helloCacheTtlMs?: number;
 }
 
 type RemoteTargetBinding = { peer?: Peer; peerSelector: string; target: string; manifest: RemoteTargetManifest["manifest"] };
@@ -123,10 +139,21 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion, compatibility, hostProbe, clientFactory, helloCacheTtlMs }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
+  const compatibilityCache = createRelayCompatibilityCache(helloCacheTtlMs);
+  const receiverWarnedVersions = new Set<string>();
+  const activeCompatibility = compatibility ?? RELAY_COMPATIBILITY;
+  const relayCarrier = createRelayCarrier({
+    ...(clientFactory ? { clientFactory } : {}),
+    ...(compatibility ? { compatibility } : {}),
+    ...(hostProbe ? { hostProbe } : {}),
+    compatibilityCache,
+    pluginVersion: pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION,
+    resolveDaemonVersion: async () => process.env.PASEO_DAEMON_VERSION || ((await ownDaemon()).version ?? null),
+  });
   let testPeer: Peer | undefined;
   const remoteTargetBindings = new Map<string, RemoteTargetBinding>();
   const pendingRemoteTargetDiscoveries = new Map<string, PendingRemoteTargetDiscovery>();
@@ -178,7 +205,7 @@ export function registerCrossDaemon(
         throw new RelayCarrierError("manifest-drift", "remote target manifest changed", undefined, undefined, false);
       }
       if (!binding.peer) throw new RelayCarrierError("unavailable", "remote target peer is unavailable", undefined, undefined, false);
-      const remote = remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier());
+      const remote = remoteTargetClient ?? createRemoteTargetClient(relayCarrier);
       const expectedManifest = binding.manifest.version;
       const callAbort = new AbortController();
       const bindingSignal = remoteTargetAbort.signal;
@@ -301,7 +328,7 @@ export function registerCrossDaemon(
         for (let attempt = 0; attempt <= REMOTE_TARGET_DISCOVERY_RETRY_COUNT; attempt += 1) {
           if (controller.signal.aborted || stopped) return { terminal: false };
           try {
-            const remote = remoteTargetClient ?? createRemoteTargetClient(createRelayCarrier());
+            const remote = remoteTargetClient ?? createRemoteTargetClient(relayCarrier);
             const discovered = remoteTargetManifest(await remote.listTools(peer, selection.target, undefined, controller.signal));
             if (!discovered) throw new RelayCarrierError("unavailable", "remote target discovery reply was invalid", undefined, undefined, false);
             const entry = { key: remoteTargetKey(selection.peer, selection.target), peer: selection.peer, target: selection.target, manifest: discovered };
@@ -313,6 +340,10 @@ export function registerCrossDaemon(
               remoteTargetBindings.delete(key);
               console.warn(`cross-daemon: remote target ${selection.target} is no longer approved`);
               return { terminal: true };
+            }
+            if (error instanceof RelayCarrierError && error.code === "version-mismatch") {
+              console.warn(`cross-daemon: ${error.message}`);
+              return { terminal: false };
             }
             if (attempt >= REMOTE_TARGET_DISCOVERY_RETRY_COUNT || !(await waitForDiscoveryBackoff(REMOTE_TARGET_DISCOVERY_BACKOFF_MS[attempt] ?? REMOTE_TARGET_DISCOVERY_BACKOFF_MS.at(-1)!, controller.signal))) return { terminal: false };
           }
@@ -342,6 +373,20 @@ export function registerCrossDaemon(
     const opened = await stores;
     const peers = withPeerPasswords(opened.peers.read(), opened.peerPasswords.read());
     const deadlineAt = waitForDiscovery ? Date.now() + REMOTE_TARGET_DISCOVERY_BUDGET_MS : 0;
+    if (!remoteTargetClient && !waitForDiscovery) {
+      const startupPeers = new Map<string, Peer>();
+      for (const selection of switchedOn.remoteTargets) {
+        if (invalidatedRemoteTargetKeys.has(remoteTargetPairKey(selection.peer, selection.target))) continue;
+        const peer = peers.find((candidate) => candidate.serverId === selection.peer || candidate.name === selection.peer);
+        if (peer && isPeerAllowed(switchedOn, peer.serverId, "outbound")) startupPeers.set(peer.serverId, peer);
+      }
+      await Promise.all([...startupPeers.values()].map(async (peer) => {
+        const result = await relayCarrier.selfTest(peer).catch(() => undefined);
+        if (result?.result === "fail" && result.reason) {
+          console.warn(`cross-daemon: ${result.reason}`);
+        }
+      }));
+    }
     const entries = await Promise.all(switchedOn.remoteTargets.map(async (selection) => {
       const key = remoteTargetKey(selection.peer, selection.target);
       const cachedEntry = cached.find((entry) => entry.key === key && entry.peer === selection.peer && entry.target === selection.target && isRemoteTargetManifestValid(entry));
@@ -404,11 +449,20 @@ export function registerCrossDaemon(
     }
     const daemon = await ownDaemon();
     try {
-      assertLocalRelayCarrierVersion({ daemonVersion: daemon.version });
+      const localCompat = await assertLocalRelayCarrierCompatibility({
+        daemonVersion: process.env.PASEO_DAEMON_VERSION || (daemon.version ?? null),
+        compatibility: activeCompatibility,
+        hostProbe,
+      });
+      if (localCompat.warnUnverified && !receiverWarnedVersions.has(localCompat.version)) {
+        receiverWarnedVersions.add(localCompat.version);
+        console.warn(`cross-daemon: Paseo ${localCompat.version} on this daemon is not on the verified list (${activeCompatibility.verifiedPaseoVersions.join(", ")}); self-test passed, continuing`);
+      }
     } catch (error) {
-      const code = error instanceof RelayCarrierError ? error.code : "version-mismatch";
-      console.error(`cross-daemon: relay carrier ${code}`);
-      return relayCarrierErrorReply(requestId, code, "relay carrier version preflight failed");
+      const code = error instanceof RelayCarrierError ? error.code : "unavailable";
+      const detail = error instanceof RelayCarrierError ? error.message : String(error);
+      console.error(`cross-daemon: ${detail}`);
+      return relayCarrierErrorReply(requestId, code, "relay carrier compatibility check failed");
     }
     const ensureTargetRelayEnabled = async () => {
       if (switchedOnSettings(await settings.read()) === null) {
@@ -461,12 +515,12 @@ export function registerCrossDaemon(
         throw new RelayCarrierError("unavailable", "test peer is not the configured paired peer");
       }
       testPeer = peerSchema.parse(testPeer ?? peer);
-      return createRelayCarrier().call(testPeer, "echo", payload, { deadlineAt: Date.now() + 15_000, mutating: false });
+      return relayCarrier.call(testPeer, "echo", payload, { deadlineAt: Date.now() + 15_000, mutating: false });
     });
     server.handle(relayCarrierTestHelloTrigger, async ({ peer }) => {
       const offer = await parseHostConnectionOffer(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
-      return selfTestPeer(peer);
+      return relayCarrier.selfTest(peer);
     });
   }
 
@@ -474,8 +528,8 @@ export function registerCrossDaemon(
     server.handle(relayCarrierTestTargetTrigger, async ({ peer, request }) => {
       const offer = await parseHostConnectionOffer(peer.link);
       if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
-      if (request.kind === "tools/list") return createRemoteTargetClient(createRelayCarrier()).listTools(peer, request.request.target, request.request.expectedManifest);
-      return createRemoteTargetClient(createRelayCarrier()).callTool(peer, request.request.target, request.request.name, request.request.arguments, request.request.expectedManifest);
+      if (request.kind === "tools/list") return createRemoteTargetClient(relayCarrier).listTools(peer, request.request.target, request.request.expectedManifest);
+      return createRemoteTargetClient(relayCarrier).callTool(peer, request.request.target, request.request.name, request.request.arguments, request.request.expectedManifest);
     });
     server.handle(relayCarrierTestPolicyTrigger, async ({ peer, action }) => {
       const offer = await parseHostConnectionOffer(peer.link);
@@ -604,6 +658,7 @@ export function registerCrossDaemon(
     // Read the switch last, so a switch-off that lands during the awaits above is not overwritten.
     const next = peersToStore({ settings: switchedOnSettings(await settings.read()), ownServerId, stored: peers.read(), ...input });
     peers.write(next);
+    compatibilityCache.clear();
     return { stored: next.length };
   });
 
@@ -637,6 +692,7 @@ export function registerCrossDaemon(
   void refreshRemoteTargets(false).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
   return async () => {
     stopped = true;
+    compatibilityCache.clear();
     invalidateRemoteTargets(null);
     unsubscribe();
     (await toolServer).stop();

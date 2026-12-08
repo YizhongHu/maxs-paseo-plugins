@@ -75,31 +75,58 @@ agents: they run as the same user. The cross-daemon tools never print a link.
 ## Interim relay carrier
 
 The package contains an interim plugin-RPC carrier for a future caller that supplies a handler. It uses the unsupported
-internal `DaemonClient.invokePluginRpc` API, pinned, from
+internal `DaemonClient.invokePluginRpc` API from
 `@getpaseo/client/internal/daemon-client`; it is deliberately isolated to
 `server/relay-carrier.server.ts` and is not exposed through the public `PaseoApi` host client. A
 pairing link and relay password are the transport gate. The receiver cannot see the caller daemon,
 so a per-peer allowlist cannot be enforced at the receiver; callers must retain the existing
 cross-daemon access policy as their local gate.
 
-The interim carrier is pinned to `@getpaseo/client` **0.19.1** and Paseo daemon/app **0.19.1**,
-configured in `shared/relay-compatibility.json` (`"schema": 1`, `"policy": "exact"`,
-`"minPaseoVersion": "0.19.1"`, `"verifiedPaseoVersions": ["0.19.1"]`,
+Compatibility is configured in `shared/relay-compatibility.json` (`"schema": 1`,
+`"policy": "capability"`, `"minPaseoVersion": "0.19.1"`, `"verifiedPaseoVersions": ["0.19.1", "0.20.2"]`,
 `"carrierProtocol": { "min": 1, "max": 1 }`, `"selfTest": { "operation": "carrier.hello",
-"deadlineMs": 10000 }`). `shared/relay-carrier.shared.ts` derives its version and protocol
-constants from that contract file, so existing pin enforcement stays unchanged while `policy` is
-`"exact"`. `shared/relay-compatibility.json` ships in the package so external deployment and
-provisioning tooling may read it directly.
+"deadlineMs": 10000 }`). `shared/relay-carrier.shared.ts` derives its version policy and protocol
+constants from that contract file, and `shared/relay-compatibility.json` ships in the package so
+external deployment and provisioning tooling may read it directly.
+
+Under `"policy": "capability"` (the default), both local and peer daemons must be at least
+`minPaseoVersion` (`0.19.1`), and each new peer session runs a fail-closed pre-dispatch compatibility
+gate before any request is dispatched (`executionStarted: false`, never `outcome-unknown`):
+
+1. **Local host probe** (memoized per process, on both caller and receiver): verifies that
+   `DaemonClient` (`connect`, `close`, `getLastServerInfoMessage`, `invokePluginRpc`),
+   `parseConnectionOfferFromUrl`, and `buildRelayWebSocketUrl` resolve from the running daemon, and
+   that the local Paseo version is known and meets `minPaseoVersion` (or is listed under `"allow-list"` / `"exact"`).
+2. **Peer `server_info`** (checked on every connect): verifies that the peer reports a valid Paseo
+   version meeting `minPaseoVersion` (or listed under `"allow-list"` / `"exact"`) and advertises
+   `features.plugins === true`.
+3. **`carrier.hello` self-test**: when no passing self-test is cached for the current peer session
+   `(peerServerId, peerVersion, localVersion, pluginVersion)` and pairing link, runs the
+   non-mutating `carrier.hello` operation inline on the same connection before dispatching the real
+   operation (and at startup for `remoteTargets` peers). Passing self-tests are cached per peer
+   session with a bounded TTL and re-run on TTL expiry, reconnect/transport failure, version change,
+   or plugin reload. Completed invalid replies fail closed and are cached as failures until a key
+   field changes or the plugin reloads. Versions at or above `minPaseoVersion` that are not in
+   `verifiedPaseoVersions` emit one warning per session in the plugin log once the self-test passes.
+4. **Legacy peer handling**: if a peer answers `carrier.hello` with `unavailable` and
+   `executionStarted: false`, it is allowed only when its Paseo version is in
+   `verifiedPaseoVersions` (with a warning); unverified versions fail closed.
 
 `cross-daemon.relay` always registers the non-mutating `carrier.hello` self-test operation whenever
 the plugin loads (regardless of target-relay settings or test environment flags). It accepts
 `{ nonce, protocol: { min, max } }` and replies with
-`{ nonce, serverId, protocol: { min, max }, plugin, paseo, operations }`. On the caller side,
-`selfTestPeer(peer)` sends `carrier.hello` through `createRelayCarrier`, verifies the echoed
-nonce, `serverId`, and protocol range overlap, and classifies the peer as `pass`, `pass-legacy`
-(for an older receiver returning `unavailable` with `executionStarted: false` on a version listed
-in `verifiedPaseoVersions`), `fail`, or `unreachable`. Existing operations are not yet gated on
-`selfTestPeer`.
+`{ nonce, serverId, protocol: { min, max }, plugin, paseo, operations }`. Setting `"policy"` to
+`"allow-list"` restricts both daemons strictly to `verifiedPaseoVersions`; `"exact"` restricts to a
+single entry.
+
+### Rollout constraint
+
+Older `cross-daemon` releases before the capability gate still enforce an exact `0.19.1` version
+pin on peers. When upgrading a multi-daemon deployment across Paseo versions, install a capability-gated
+`cross-daemon` release on every participating daemon while all daemons are still running Paseo
+`0.19.1`. Only after every daemon runs the updated plugin may individual daemons upgrade Paseo to
+newer versions (such as `0.20.2`). If a daemon upgrades Paseo before an older caller updates its
+plugin, calls from the older caller fail closed with `version-mismatch` before dispatch.
 
 Paseo compiles a plugin from its installed folder, and a Git install has no `node_modules` there,
 so the plugin never imports `@getpaseo/client` or a runtime `@getpaseo/protocol` module by name.
@@ -108,21 +135,17 @@ so the plugin never imports `@getpaseo/client` or a runtime `@getpaseo/protocol`
 plugin process's `process.argv[1]`, falling back to the working directory's `node_modules`, as
 under Vitest), and `relay-carrier.server.ts` declares local structural types for the client
 configuration it passes. A host without these packages fails only the carrier call, not plugin
-startup. Both the
-local SDK package and the peer daemon are checked before a call; unknown or mismatched versions log and
-fail with a typed `version-mismatch` error. The exact pin is recorded in `package-lock.json`,
-with npm integrity `sha512-9ORYPhhG/21dEPnevEN40QPrGx8+cFB2pKhYrNSL39kO7TbWEhLAHlu+eLEzfwdzedPCAGHP3UcmoQRyzscSQw==`,
-and the published typing evidence is
-`node_modules/@getpaseo/client/dist/daemon-client-core.d.ts`, SHA-256
-`dec10cb1f6f9990883298aec8146d1054fbd748e1ab68321acef4ae383055896`, which declares
-`invokePluginRpc(pluginId, method, input): Promise<unknown>`.
+startup. Both the local daemon and the peer daemon are checked before dispatch; incompatible or
+unknown versions log the reason locally and fail with a typed `version-mismatch` error.
 
-The `@getpaseo/client` and `@getpaseo/protocol` devDependencies serve only the tests and the
+The `@getpaseo/client` and `@getpaseo/protocol` devDependencies serve only the unit tests and the
 local-checkout fallback; the plugin bundle contains neither. `@getpaseo/plugin` and
-`@getpaseo/protocol` remain at 0.9.2. The `esbuild` (0.25.12) and `typescript5` (TypeScript 5.9.3)
-devDependencies match the Paseo 0.19.1 compiler: `server/plugin-compile.test.ts` checks every
-non-test source against the imports that compiler accepts without a local install, and bundles a
-copy of the plugin with no reachable `node_modules`.
+`@getpaseo/protocol` remain at `0.9.2`. The `esbuild` (`0.25.12`) and `typescript5` (TypeScript `5.9.3`)
+devDependencies mirror the Paseo `0.19.1` plugin compiler rules (`server/plugin-compile.test.ts` checks
+every non-test source against those mirrored import rules and bundles a copy of the plugin with no
+reachable `node_modules`). Note that `plugin-compile.test.ts` mirrors the `0.19.1` compiler
+specifically; compiler rules in newer Paseo releases are not re-mirrored in that unit test and are
+validated via real-daemon cross-version integration tests.
 
 Each request carries protocol version, UUID request ID, operation, a relative deadline budget,
 mutating flag and payload. Requests remain capped at 256 KiB. The carrier response envelope allows
