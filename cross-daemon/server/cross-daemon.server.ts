@@ -29,8 +29,20 @@ import { installTargetProxy, installToolProxy, isToolProxyReady } from "./tool-p
 import { serveTools, type TargetCall } from "./tool-socket.server";
 import { createTools, type DaemonIdentity } from "./tools.server";
 import { parseHostConnectionOffer } from "./host-runtime.server";
-import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, type RelayCarrierHandler } from "./relay-carrier.server";
-import { relayCarrierRpc, relayCarrierTestPolicyTrigger, relayCarrierTestTargetTrigger, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import { assertLocalRelayCarrierVersion, createPeerDaemonClient, handleRelayCarrierRequest, relayCarrierErrorReply, RelayCarrierError, selfTestPeer, type RelayCarrierHandler } from "./relay-carrier.server";
+import {
+  CROSS_DAEMON_PLUGIN_VERSION,
+  hasCarrierProtocolOverlap,
+  RELAY_CARRIER_HELLO_OPERATION,
+  RELAY_CARRIER_PROTOCOL_RANGE,
+  relayCarrierHelloRequestSchema,
+  relayCarrierRpc,
+  relayCarrierTestHelloTrigger,
+  relayCarrierTestPolicyTrigger,
+  relayCarrierTestTargetTrigger,
+  relayCarrierTestTrigger,
+  type RelayCarrierHelloReply,
+} from "../shared/relay-carrier.shared";
 import { createRelayCarrier } from "./relay-carrier.server";
 import { createRemoteTargetClient, targetRelayHandler, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { targetManifestSchema, targetResponseSchema } from "../shared/target-registry.shared";
@@ -71,6 +83,7 @@ interface CrossDaemonDependencies {
   targetExecutor?: TargetExecutor;
   targetRegistry?: TargetRegistry;
   remoteTargetClient?: RemoteTargetClient;
+  pluginVersion?: string;
 }
 
 type RemoteTargetBinding = { peer?: Peer; peerSelector: string; target: string; manifest: RemoteTargetManifest["manifest"] };
@@ -110,7 +123,7 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
@@ -374,9 +387,8 @@ export function registerCrossDaemon(
     peers.keepOnly((serverId) => switchedOnValues !== null && isPeerAllowed(switchedOnValues, serverId, "outbound"));
   };
 
-  // This is the sole receiver entry point for the interim carrier. The operation
-  // remains unavailable until a future feature supplies a target handler; keeping
-  // the endpoint registered gives callers a typed, fail-closed response.
+  // This is the sole receiver entry point for the carrier. carrier.hello is always
+  // registered whenever the plugin loads; target operations remain gated by the switch.
   server.handle(relayCarrierRpc, async (input) => {
     const operation = typeof input === "object" && input !== null && typeof Reflect.get(input, "operation") === "string"
       ? Reflect.get(input, "operation") as string
@@ -387,7 +399,9 @@ export function registerCrossDaemon(
     if ((operation === "mcp.tools/list" || operation === "mcp.tools/call") && switchedOnSettings(await settings.read()) === null) {
       return relayCarrierErrorReply(requestId, "unavailable", "relay operation is unavailable");
     }
-    await refreshConfiguredTargets();
+    if (operation !== RELAY_CARRIER_HELLO_OPERATION) {
+      await refreshConfiguredTargets();
+    }
     const daemon = await ownDaemon();
     try {
       assertLocalRelayCarrierVersion({ daemonVersion: daemon.version });
@@ -402,16 +416,40 @@ export function registerCrossDaemon(
       }
     };
     const targetHandler = targetExecutor ? targetRelayHandler(targetExecutor, ensureTargetRelayEnabled, targetSwitchAbort.signal) : undefined;
-    const handler = targetHandler || relayHandler
-      ? async (request: Parameters<RelayCarrierHandler>[0], context: Parameters<RelayCarrierHandler>[1]) => {
-          if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
-            if (!targetHandler) throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
-            return targetHandler(request, context);
-          }
-          if (relayHandler) return relayHandler(request, context);
-          throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
-        }
-      : undefined;
+    const handleHello = (request: Parameters<RelayCarrierHandler>[0]): RelayCarrierHelloReply => {
+      if (request.mutating) {
+        throw new RelayCarrierError("malformed", "carrier.hello must not be mutating", undefined, undefined, false);
+      }
+      const parsed = relayCarrierHelloRequestSchema.safeParse(request.payload);
+      if (!parsed.success) {
+        throw new RelayCarrierError("malformed", "invalid carrier.hello request", undefined, undefined, false);
+      }
+      if (!hasCarrierProtocolOverlap(parsed.data.protocol, RELAY_CARRIER_PROTOCOL_RANGE)) {
+        throw new RelayCarrierError("version-mismatch", "no shared carrier protocol", undefined, undefined, false);
+      }
+      return {
+        nonce: parsed.data.nonce,
+        serverId: daemon.serverId,
+        protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+        plugin: pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION,
+        paseo: daemon.version ?? "unknown",
+        operations: [
+          RELAY_CARRIER_HELLO_OPERATION,
+          ...(targetHandler ? ["mcp.tools/list", "mcp.tools/call"] : []),
+        ],
+      };
+    };
+    const handler: RelayCarrierHandler = async (request, context) => {
+      if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+        return handleHello(request);
+      }
+      if (request.operation === "mcp.tools/list" || request.operation === "mcp.tools/call") {
+        if (!targetHandler) throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
+        return targetHandler(request, context);
+      }
+      if (relayHandler) return relayHandler(request, context);
+      throw new RelayCarrierError("unavailable", "relay operation is unavailable", undefined, undefined, false);
+    };
     return handleRelayCarrierRequest(input, handler);
   });
 
@@ -424,6 +462,11 @@ export function registerCrossDaemon(
       }
       testPeer = peerSchema.parse(testPeer ?? peer);
       return createRelayCarrier().call(testPeer, "echo", payload, { deadlineAt: Date.now() + 15_000, mutating: false });
+    });
+    server.handle(relayCarrierTestHelloTrigger, async ({ peer }) => {
+      const offer = await parseHostConnectionOffer(peer.link);
+      if (!offer || offer.serverId !== peer.serverId) throw new RelayCarrierError("unavailable", "test peer is not a paired relay peer");
+      return selfTestPeer(peer);
     });
   }
 

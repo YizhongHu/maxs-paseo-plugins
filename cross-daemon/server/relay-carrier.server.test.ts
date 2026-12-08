@@ -13,11 +13,21 @@ import {
   readPackageVersionFromEntrypoint,
   relayCarrierErrorReply,
   RelayCarrierError,
+  selfTestPeer,
   type RelayCarrierClient,
   type RelayCarrierClientFactory,
 } from "./relay-carrier.server";
 import { importHostPackage } from "./host-runtime.server";
-import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_MAX_RESPONSE_BYTES, RELAY_CARRIER_PROTOCOL_VERSION, relayCarrierTestTrigger } from "../shared/relay-carrier.shared";
+import {
+  CROSS_DAEMON_PLUGIN_VERSION,
+  RELAY_CARRIER_HELLO_OPERATION,
+  RELAY_CARRIER_MAX_DEADLINE_MS,
+  RELAY_CARRIER_MAX_RESPONSE_BYTES,
+  RELAY_CARRIER_PROTOCOL_RANGE,
+  RELAY_CARRIER_PROTOCOL_VERSION,
+  relayCarrierHelloRequestSchema,
+  relayCarrierTestTrigger,
+} from "../shared/relay-carrier.shared";
 
 // Run with neither the daemon (process.argv[1]) nor the working directory able to resolve the host SDK.
 async function withoutHostSdk(run: () => Promise<void>): Promise<void> {
@@ -501,5 +511,177 @@ describe("relay carrier", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("selfTestPeer (carrier.hello)", () => {
+  const helloReceiver = (
+    overrides: Partial<{
+      nonce: string;
+      serverId: string;
+      protocol: { min: number; max: number };
+      plugin: string;
+      paseo: string;
+      operations: string[];
+    }> = {},
+  ): RelayCarrierClient["invokePluginRpc"] => {
+    return async (_pluginId, _method, input) => handleRelayCarrierRequest(input, (request) => {
+      expect(request.operation).toBe(RELAY_CARRIER_HELLO_OPERATION);
+      expect(request.mutating).toBe(false);
+      const req = relayCarrierHelloRequestSchema.parse(request.payload);
+      return {
+        nonce: overrides.nonce ?? req.nonce,
+        serverId: overrides.serverId ?? peer.serverId,
+        protocol: overrides.protocol ?? RELAY_CARRIER_PROTOCOL_RANGE,
+        plugin: overrides.plugin ?? CROSS_DAEMON_PLUGIN_VERSION,
+        paseo: overrides.paseo ?? "0.19.1",
+        operations: overrides.operations ?? ["carrier.hello", "mcp.tools/list", "mcp.tools/call"],
+      };
+    });
+  };
+
+  it("classifies a valid carrier.hello reply as pass", async () => {
+    const result = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      clientFactory: fakeFactory(helloReceiver()),
+      log: () => {},
+    });
+    expect(result).toMatchObject({
+      result: "pass",
+      paseo: "0.19.1",
+      protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+      reply: {
+        serverId: peer.serverId,
+        plugin: CROSS_DAEMON_PLUGIN_VERSION,
+        paseo: "0.19.1",
+        operations: ["carrier.hello", "mcp.tools/list", "mcp.tools/call"],
+      },
+    });
+  });
+
+  it("classifies nonce mismatch, serverId mismatch, malformed reply, and no protocol overlap as fail", async () => {
+    const baseOptions = { clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {} };
+
+    const nonceMismatch = await selfTestPeer(peer, {
+      ...baseOptions,
+      clientFactory: fakeFactory(helloReceiver({ nonce: "ffffffffffffffffffffffffffffffff" })),
+    });
+    expect(nonceMismatch.result).toBe("fail");
+    expect(nonceMismatch.reason).toContain("nonce did not match");
+
+    const replyServerMismatch = await selfTestPeer(peer, {
+      ...baseOptions,
+      clientFactory: fakeFactory(helloReceiver({ serverId: "other-peer" })),
+    });
+    expect(replyServerMismatch.result).toBe("fail");
+    expect(replyServerMismatch.reason).toContain("other-peer");
+
+    const serverInfoMismatch = await selfTestPeer(peer, {
+      ...baseOptions,
+      clientFactory: {
+        create: () => ({
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId: "wrong-server-info", version: "0.19.1" }),
+          invokePluginRpc: helloReceiver(),
+        }),
+      },
+    });
+    expect(serverInfoMismatch.result).toBe("fail");
+    expect(serverInfoMismatch.reason).toContain("wrong-server-info");
+
+    const malformedReply = await selfTestPeer(peer, {
+      ...baseOptions,
+      clientFactory: fakeFactory(async (_pluginId, _method, input) => handleRelayCarrierRequest(input, () => ({ bad: true }))),
+    });
+    expect(malformedReply.result).toBe("fail");
+    expect(malformedReply.reason).toContain("not a valid hello");
+
+    const noOverlap = await selfTestPeer(peer, {
+      ...baseOptions,
+      clientFactory: fakeFactory(helloReceiver({ protocol: { min: 2, max: 3 } })),
+    });
+    expect(noOverlap.result).toBe("fail");
+    expect(noOverlap.reason).toContain("no shared carrier protocol");
+  });
+
+  it("classifies legacy unavailable as pass-legacy only when peer version is verified", async () => {
+    const legacyReceiver: RelayCarrierClient["invokePluginRpc"] = async (_pluginId, _method, input) =>
+      handleRelayCarrierRequest(input, undefined);
+
+    const verified = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      clientFactory: fakeFactory(legacyReceiver, "0.19.1"),
+      log: () => {},
+    });
+    expect(verified).toMatchObject({ result: "pass-legacy", paseo: "0.19.1", protocol: null });
+
+    const unverified = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      verifiedPaseoVersions: [],
+      clientFactory: fakeFactory(legacyReceiver, "0.19.1"),
+      log: () => {},
+    });
+    expect(unverified.result).toBe("fail");
+    expect(unverified.reason).toContain("not verified");
+
+    const legacyServerInfoMismatch = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      clientFactory: {
+        create: () => ({
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId: "wrong-server-info", version: "0.19.1" }),
+          invokePluginRpc: legacyReceiver,
+        }),
+      },
+      log: () => {},
+    });
+    expect(legacyServerInfoMismatch.result).toBe("fail");
+
+    const mismatchedPeerVersion = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      clientFactory: fakeFactory(legacyReceiver, "0.18.1"),
+      log: () => {},
+    });
+    expect(mismatchedPeerVersion.result).toBe("fail");
+  });
+
+  it("classifies transport timeout and connect failures as unreachable", async () => {
+    const connectTimeout = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      deadlineMs: 10,
+      log: () => {},
+      clientFactory: {
+        create: () => ({
+          connect: () => new Promise<void>((resolve) => setTimeout(resolve, 40)),
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId: peer.serverId, version: "0.19.1" }),
+          invokePluginRpc: async () => null,
+        }),
+      },
+    });
+    expect(connectTimeout).toMatchObject({ result: "unreachable", protocol: null });
+
+    const connectRejected = await selfTestPeer(peer, {
+      clientSdkVersion: "0.19.1",
+      daemonVersion: "0.19.1",
+      log: () => {},
+      clientFactory: {
+        create: () => ({
+          connect: async () => { throw new Error("ECONNREFUSED"); },
+          close: async () => {},
+          getLastServerInfoMessage: () => null,
+          invokePluginRpc: async () => null,
+        }),
+      },
+    });
+    expect(connectRejected).toMatchObject({ result: "unreachable", paseo: null, protocol: null });
   });
 });
