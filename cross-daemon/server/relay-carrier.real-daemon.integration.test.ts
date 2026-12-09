@@ -33,8 +33,43 @@ import { relayServerName } from "./relay-server-name.server";
 const execFile = promisify(execFileCallback);
 const enabled = process.env.PASEO_REAL_DAEMON === "1";
 const homes: string[] = [];
+const homeSpecs = new Map<string, DaemonRuntimeSpec>();
 const daemons: ChildProcess[] = [];
 const targetServers: Array<{ close(): Promise<void> }> = [];
+
+interface DaemonRuntimeSpec {
+  bin: string;
+  pathPrefix?: string;
+}
+
+const runtimeSpecA: DaemonRuntimeSpec = {
+  bin: process.env.CROSS_DAEMON_REAL_PASEO_BIN_A || "paseo",
+  pathPrefix: process.env.CROSS_DAEMON_REAL_PASEO_PATH_A,
+};
+const runtimeSpecB: DaemonRuntimeSpec = {
+  bin: process.env.CROSS_DAEMON_REAL_PASEO_BIN_B || "paseo",
+  pathPrefix: process.env.CROSS_DAEMON_REAL_PASEO_PATH_B,
+};
+const crossVersionBinB = process.env.CROSS_DAEMON_REAL_PASEO_BIN_B;
+const crossVersionSkipReason = !enabled
+  ? "set PASEO_REAL_DAEMON=1 to run"
+  : crossVersionBinB
+    ? ""
+    : "set CROSS_DAEMON_REAL_PASEO_BIN_B to run cross-version legs";
+
+function isolatedPaseoEnv(spec: DaemonRuntimeSpec, extraEnv: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+  if (spec.pathPrefix) env.PATH = `${spec.pathPrefix}:${env.PATH ?? ""}`;
+  delete env.VITEST;
+  delete env.VITEST_WORKER_ID;
+  delete env.PASEO_CLI;
+  delete env.PASEO_HOME;
+  delete env.PASEO_AGENT_CWD;
+  delete env.PASEO_AGENT_ID;
+  delete env.PASEO_WORKSPACE_ID;
+  return env;
+}
+
 const testRequire = createRequire(import.meta.url);
 type NodeWebSocket = new (url: string, protocols?: string | string[], options?: { headers?: Record<string, string> }) => ReturnType<WebSocketFactory>;
 const webSocketFactory: WebSocketFactory = (url, options) => {
@@ -42,47 +77,38 @@ const webSocketFactory: WebSocketFactory = (url, options) => {
   return new WebSocket(url, options?.protocols, { headers: options?.headers });
 };
 
-async function paseo(args: string[], timeout = 15_000): Promise<string> {
-  const env = { ...process.env };
-  delete env.VITEST;
-  delete env.VITEST_WORKER_ID;
-  delete env.PASEO_CLI;
-  delete env.PASEO_HOME;
-  delete env.PASEO_AGENT_CWD;
-  delete env.PASEO_AGENT_ID;
-  delete env.PASEO_WORKSPACE_ID;
-  const result = await execFile("paseo", args, { env, maxBuffer: 4 * 1024 * 1024, timeout, killSignal: "SIGKILL" });
+async function paseo(args: string[], timeout = 15_000, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<string> {
+  const env = isolatedPaseoEnv(spec);
+  const result = await execFile(spec.bin, args, { env, maxBuffer: 4 * 1024 * 1024, timeout, killSignal: "SIGKILL" });
   return result.stdout;
 }
 
-async function paseoWithoutOutput(args: string[], timeout = 120_000): Promise<void> {
-  const env = { ...process.env };
-  delete env.VITEST;
-  delete env.VITEST_WORKER_ID;
-  delete env.PASEO_CLI;
-  delete env.PASEO_HOME;
-  delete env.PASEO_AGENT_CWD;
-  delete env.PASEO_AGENT_ID;
-  delete env.PASEO_WORKSPACE_ID;
+async function paseoWithoutOutput(args: string[], timeout = 120_000, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<void> {
+  const env = isolatedPaseoEnv(spec);
   await new Promise<void>((resolvePromise, reject) => {
-    const child = spawn("paseo", args, { env, stdio: "ignore" });
+    const child = spawn(spec.bin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    const stderr: string[] = [];
+    child.stdout?.resume();
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 20) stderr.push(chunk.toString("utf8"));
+    });
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error("paseo command timed out"));
+      reject(new Error(`paseo command timed out (${args.slice(0, 3).join(" ")}): ${stderr.join("")}`));
     }, timeout);
     child.once("error", reject);
     child.once("exit", (code) => {
       clearTimeout(timer);
       if (code === 0) resolvePromise();
-      else reject(new Error(`paseo command exited with code ${code ?? "unknown"}`));
+      else reject(new Error(`paseo command exited with code ${code ?? "unknown"} (${args.slice(0, 3).join(" ")}): ${stderr.join("").slice(0, 500)}`));
     });
   });
 }
 
-async function configure(home: string, port: number): Promise<void> {
-  await paseo(["daemon", "config", "set", "daemon.listen", `127.0.0.1:${port}`, "--home", home]);
-  await paseo(["daemon", "config", "set", "daemon.relay.enabled", "true", "--home", home]);
-  await paseo(["daemon", "config", "set", "pluginsEnabled", "true", "--home", home]);
+async function configure(home: string, port: number, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<void> {
+  await paseo(["daemon", "config", "set", "daemon.listen", `127.0.0.1:${port}`, "--home", home], 15_000, spec);
+  await paseo(["daemon", "config", "set", "daemon.relay.enabled", "true", "--home", home], 15_000, spec);
+  await paseo(["daemon", "config", "set", "pluginsEnabled", "true", "--home", home], 15_000, spec);
 }
 
 async function reservePort(): Promise<number> {
@@ -113,26 +139,21 @@ async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean, 
   throw new Error(`timed out waiting for ${label}: ${String(last)}`);
 }
 
-async function startDaemon(home: string, port: number, extraEnv: NodeJS.ProcessEnv = {}): Promise<void> {
-  const env: NodeJS.ProcessEnv = { ...process.env, PASEO_CROSS_DAEMON_TEST_ECHO: "1", ...extraEnv };
+async function startDaemon(home: string, port: number, extraEnv: NodeJS.ProcessEnv = {}, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<ChildProcess> {
+  homeSpecs.set(home, spec);
+  const env = isolatedPaseoEnv(spec, { PASEO_CROSS_DAEMON_TEST_ECHO: "1", ...extraEnv });
   if (extraEnv.PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG) env.PASEO_CROSS_DAEMON_TEST_TARGETS = "1";
-  delete env.VITEST;
-  delete env.VITEST_WORKER_ID;
-  delete env.PASEO_CLI;
-  delete env.PASEO_HOME;
-  delete env.PASEO_AGENT_CWD;
-  delete env.PASEO_AGENT_ID;
-  delete env.PASEO_WORKSPACE_ID;
-  const child = spawn("paseo", ["daemon", "run", "--home", home], {
+  const child = spawn(spec.bin, ["daemon", "run", "--home", home], {
     env,
     stdio: "ignore",
   });
   daemons.push(child);
   await waitFor(
-    async () => JSON.parse(await paseo(["daemon", "status", "--home", home, "--json"])) as { listen?: string },
+    async () => JSON.parse(await paseo(["daemon", "status", "--home", home, "--json"], 15_000, spec)) as { listen?: string },
     (status) => status.listen === `127.0.0.1:${port}`,
     `daemon ${port}`,
   );
+  return child;
 }
 
 async function readBody(request: IncomingMessage): Promise<unknown> {
@@ -291,22 +312,22 @@ function removeInstallClone(): void {
   installSourcePromises.clear();
 }
 
-async function installCrossDaemon(home: string, requestedRef?: string): Promise<void> {
+async function installCrossDaemon(home: string, requestedRef?: string, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<void> {
   const source = await cleanGitInstallSource(requestedRef);
-  await paseoWithoutOutput(["plugin", "add", source.url, "--ref", source.ref, "--path", "cross-daemon", "--home", home, "--json"]);
+  await paseoWithoutOutput(["plugin", "add", source.url, "--ref", source.ref, "--path", "cross-daemon", "--home", home, "--json"], 120_000, spec);
   const installed = resolve(home, "plugins", "cross-daemon");
   expect(findFile(installed, "paseo-plugin.json").length).toBeGreaterThan(0);
   expect(findNodeModules(installed)).toEqual([]);
   await waitFor(
-    async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", home, "--json"])) as Array<{ status?: string }>,
+    async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", home, "--json"], 15_000, spec)) as Array<{ status?: string }>,
     (plugins) => plugins[0]?.status === "running",
     `cross-daemon plugin in ${home}`,
   );
 }
 
-async function pairing(home: string): Promise<{ serverId: string; url: string }> {
-  const status = JSON.parse(await paseo(["daemon", "status", "--home", home, "--json"])) as { serverId: string };
-  const offer = JSON.parse(await paseo(["daemon", "pair", "--relay", "--home", home, "--json"])) as { url: string };
+async function pairing(home: string, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<{ serverId: string; url: string }> {
+  const status = JSON.parse(await paseo(["daemon", "status", "--home", home, "--json"], 15_000, spec)) as { serverId: string };
+  const offer = JSON.parse(await paseo(["daemon", "pair", "--relay", "--home", home, "--json"], 15_000, spec)) as { url: string };
   return { serverId: status.serverId, url: offer.url };
 }
 
@@ -487,7 +508,9 @@ async function cleanupIsolatedResources(): Promise<void> {
   for (const child of children) child.kill("SIGKILL");
   for (const target of targetServers.splice(0)) await target.close().catch(() => {});
   for (const home of homes.splice(0)) {
-    await paseo(["daemon", "stop", "--home", home], 10_000).catch(() => {});
+    const spec = homeSpecs.get(home) ?? runtimeSpecA;
+    homeSpecs.delete(home);
+    await paseo(["daemon", "stop", "--home", home], 10_000, spec).catch(() => {});
     await rm(home, { recursive: true, force: true });
   }
   })();
@@ -1131,8 +1154,8 @@ function storedServerFor(stored: StoredAgentConfig, home: string, key: string): 
   return Object.entries(stored.mcpServers ?? {}).find(([, server]) => server.args?.[0] === proxyPath)?.[0];
 }
 
-async function pluginLogLines(home: string): Promise<string[]> {
-  const raw = await paseo(["plugin", "logs", "cross-daemon", "--home", home, "--json"]);
+async function pluginLogLines(home: string, spec: DaemonRuntimeSpec = runtimeSpecA): Promise<string[]> {
+  const raw = await paseo(["plugin", "logs", "cross-daemon", "--home", home, "--json"], 15_000, spec);
   const lines: string[] = [];
   const walk = (value: unknown): void => {
     if (typeof value === "string") lines.push(...value.split("\n"));
@@ -1334,5 +1357,226 @@ describe("real isolated-daemon relay naming", () => {
       real: { grants: 16, finishStatus: "idle", calls: ["manage_project_config"] },
       long64: { grants: 16, finishStatus: "idle", calls: ["manage_project_config"] },
     });
+  }, 900_000);
+});
+
+describe("real isolated-daemon cross-version compatibility (R2-C S2)", () => {
+  const baseRef = process.env.CROSS_DAEMON_BASE_REF || "258d1b6304b61bf6a5048cffe101814897449e1f";
+  const refA = process.env.CROSS_DAEMON_INSTALL_REF_A || process.env.CROSS_DAEMON_INSTALL_REF || "HEAD";
+  const refB = process.env.CROSS_DAEMON_INSTALL_REF_B || process.env.CROSS_DAEMON_INSTALL_REF || "HEAD";
+
+  async function startCrossPair(
+    prefixA: string,
+    prefixB: string,
+    specA: DaemonRuntimeSpec,
+    specB: DaemonRuntimeSpec,
+    pluginRefA: string,
+    pluginRefB: string,
+    serveTargetsOnB: boolean,
+  ) {
+    const shaped = serveTargetsOnB ? await startShapedTarget(REAL_SHAPED_TARGET, REAL_SHAPED_TOOLS) : undefined;
+    const slowAlpha = serveTargetsOnB ? await startMcpTarget("alpha_echo", "ALPHA", undefined, { slowMs: 3_000, controlSlowMs: 100 }) : undefined;
+    const targetConfig = serveTargetsOnB && slowAlpha
+      ? JSON.stringify({
+          "test-alpha": { url: slowAlpha.url, manifest: { version: slowAlpha.manifest, tools: slowAlpha.tools }, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: true, headers: {} },
+          "test-beta": { url: slowAlpha.url, manifest: { version: slowAlpha.manifest, tools: slowAlpha.tools }, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: false, headers: {} },
+          "test-disabled": { url: slowAlpha.url, manifest: { version: slowAlpha.manifest, tools: slowAlpha.tools }, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, enabled: false, headers: {} },
+        })
+      : undefined;
+    const homeA = await mkdtemp(`/tmp/${prefixA}`);
+    const homeB = await mkdtemp(`/tmp/${prefixB}`);
+    homes.push(homeA, homeB);
+    const [portA, portB] = await Promise.all([reservePort(), reservePort()]);
+    await Promise.all([configure(homeA, portA, specA), configure(homeB, portB, specB)]);
+    const envA: NodeJS.ProcessEnv = { PASEO_CROSS_DAEMON_TEST_ECHO: "1", ...(targetConfig ? { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig } : {}) };
+    const envB: NodeJS.ProcessEnv = { PASEO_CROSS_DAEMON_TEST_ECHO: "1", ...(targetConfig ? { PASEO_CROSS_DAEMON_TEST_TARGET_CONFIG: targetConfig } : {}) };
+    const childA = await startDaemon(homeA, portA, envA, specA);
+    await new Promise((r) => setTimeout(r, 2_000));
+    await installCrossDaemon(homeA, pluginRefA, specA);
+
+    const childB = await startDaemon(homeB, portB, envB, specB);
+    await new Promise((r) => setTimeout(r, 2_000));
+    if (serveTargetsOnB && shaped && slowAlpha) {
+      await writeTargets(homeB, [
+        { name: REAL_SHAPED_TARGET, url: shaped.url, deadlineMs: 30_000, maxRequestBytes: 16_384, maxResponseBytes: 65_536, manifest: { version: shaped.manifest, tools: shaped.tools }, enabled: true, headerRefs: {} },
+        { name: "test-alpha", url: slowAlpha.url, deadlineMs: 2_000, maxRequestBytes: 16_384, maxResponseBytes: 16_384, manifest: { version: slowAlpha.manifest, tools: slowAlpha.tools }, enabled: true, headerRefs: {} },
+      ]);
+    }
+    await installCrossDaemon(homeB, pluginRefB, specB);
+
+    const [a, b] = await Promise.all([pairing(homeA, specA), pairing(homeB, specB)]);
+    await Promise.all([setRelayEnabled(a, true), setRelayEnabled(b, true)]);
+    const peerB = { serverId: b.serverId, name: "peer-b", link: b.url };
+    const peerA = { serverId: a.serverId, name: "peer-a", link: a.url };
+    return { homeA, homeB, portA, portB, envB, childA, childB, a, b, peerA, peerB, shaped, slowAlpha };
+  }
+
+  async function expectInvokeFailure(peer: { serverId: string; url: string }, method: string, input: unknown): Promise<string> {
+    try {
+      await invokePlugin(peer, method, input);
+      throw new Error(`expected ${method} to fail`);
+    } catch (error) {
+      return error instanceof Error ? `${error.message} ${JSON.stringify(error)}` : String(error);
+    }
+  }
+
+  it.skipIf(crossVersionSkipReason !== "")(`L1/L2 base 258d1b63 fails closed and L1/L2 head passes with 0.19.1 <-> 0.20.2, real-shaped target, 1/2/4 MiB, and slow mutating legs${crossVersionSkipReason ? ` [skipped: ${crossVersionSkipReason}]` : ""}`, async () => {
+    // L1 base: caller 0.20.2 (base) -> serving 0.19.1 (base) FAIL
+    {
+      const pair = await startCrossPair("cd-l1b-a-", "cd-l1b-b-", runtimeSpecB, runtimeSpecA, baseRef, baseRef, true);
+      const err = await expectInvokeFailure(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: "CANARY-L1-BASE" } } },
+      });
+      expect(err).toMatch(/requires (@getpaseo\/client|Paseo daemon) 0\.19\.1; found 0\.20\.2/);
+      expect(pair.slowAlpha!.toolCallValues()).toEqual([]);
+      console.log(`REAL_DAEMON_L1_BASE_SUMMARY FAIL-AS-EXPECTED targetCalls=0 err=${JSON.stringify(err.slice(0, 160))}`);
+    }
+    await cleanupIsolatedResources();
+
+    // L2 base: caller 0.19.1 (base) -> serving 0.20.2 (base) FAIL
+    {
+      const pair = await startCrossPair("cd-l2b-a-", "cd-l2b-b-", runtimeSpecA, runtimeSpecB, baseRef, baseRef, true);
+      const err = await expectInvokeFailure(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: "CANARY-L2-BASE" } } },
+      });
+      expect(err).toContain("version preflight failed");
+      expect(pair.slowAlpha!.toolCallValues()).toEqual([]);
+      console.log(`REAL_DAEMON_L2_BASE_SUMMARY FAIL-AS-EXPECTED targetCalls=0 err=${JSON.stringify(err.slice(0, 160))}`);
+    }
+    await cleanupIsolatedResources();
+
+    // L1 head (A=0.20.2 -> B=0.19.1) and L2 head (A=0.19.1 -> B=0.20.2)
+    for (const [leg, specCaller, specServer] of [
+      ["L1_HEAD", runtimeSpecB, runtimeSpecA],
+      ["L2_HEAD", runtimeSpecA, runtimeSpecB],
+    ] as const) {
+      const expectedPeerVersion = specServer === runtimeSpecB ? "0.20.2" : "0.19.1";
+      const pair = await startCrossPair(`cd-${leg.toLowerCase()}-a-`, `cd-${leg.toLowerCase()}-b-`, specCaller, specServer, refA, refB, true);
+      const hello = await invokePlugin(pair.a, "cross-daemon.test-hello-trigger", { peer: pair.peerB });
+      expect(hello).toMatchObject({
+        result: "pass",
+        paseo: expectedPeerVersion,
+        protocol: { min: 1, max: 1 },
+        reply: { serverId: pair.b.serverId, paseo: expectedPeerVersion, operations: expect.arrayContaining(["carrier.hello", "mcp.tools/list", "mcp.tools/call"]) },
+      });
+
+      const listed = await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/list", request: { target: REAL_SHAPED_TARGET, expectedManifest: pair.shaped!.manifest } },
+      }) as { manifest: string; result: { tools: unknown[] } };
+      expect(listed.result.tools).toHaveLength(16);
+
+      const canary = `CANARY-${leg}-${randomUUID()}`;
+      const called = await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: REAL_SHAPED_TARGET, name: "claim_item", arguments: { operation: "claim", note: canary }, expectedManifest: pair.shaped!.manifest } },
+      }) as { manifest: string; result: { content: Array<{ text: string }> } };
+      expect(called.manifest).toBe(pair.shaped!.manifest);
+      expect(pair.shaped!.calls().filter((c) => c.args.note === canary)).toEqual([{ tool: "claim_item", args: { operation: "claim", note: canary } }]);
+
+      for (const sizeMiB of [1, 2, 4]) {
+        const m = await measureReplySize(pair.a, pair.b, sizeMiB * 1024 * 1024);
+        console.log(`REAL_DAEMON_${leg}_REPLY_SIZE sizeMiB=${sizeMiB} status=${m.status} elapsedMs=${Math.round(m.elapsedMs)} load1m=${loadavg()[0].toFixed(1)}`);
+        expect(m.status).toBe("PASS");
+      }
+
+      const slowErr = await expectInvokeFailure(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: "slow" } } },
+      });
+      await new Promise((r) => setTimeout(r, 3_200));
+      expect(slowErr).toContain("mutation outcome is unknown");
+      const slowCtrl = await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: "slow-control" } } },
+      });
+      expect(slowCtrl).toMatchObject({ manifest: pair.slowAlpha!.manifest });
+      expect(pair.slowAlpha!.slowCalls().find((c) => c.value === "slow")).toEqual({ value: "slow", started: true, aborted: true, committed: false });
+      expect(pair.slowAlpha!.slowCalls().find((c) => c.value === "slow-control")).toEqual({ value: "slow-control", started: true, aborted: false, committed: true });
+      console.log(`REAL_DAEMON_${leg}_SUMMARY PASS hello=pass peerVersion=${expectedPeerVersion} tools=16 canaryCalls=1 sizes=1,2,4MiB slow=outcome-unknown`);
+      await cleanupIsolatedResources();
+    }
+  }, 900_000);
+
+  it.skipIf(crossVersionSkipReason !== "")(`L3, L4, and L6 cross-version transition and stop/restart legs${crossVersionSkipReason ? ` [skipped: ${crossVersionSkipReason}]` : ""}`, async () => {
+    // L3: head caller 0.19.1 -> base 258d1b63 serving on 0.20.2: refuses pre-dispatch, target 0 calls
+    {
+      const pair = await startCrossPair("cd-l3-a-", "cd-l3-b-", runtimeSpecA, runtimeSpecB, refA, baseRef, true);
+      const hello = await invokePlugin(pair.a, "cross-daemon.test-hello-trigger", { peer: pair.peerB });
+      expect(hello).toMatchObject({ result: "fail" });
+      const err = await expectInvokeFailure(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: "CANARY-L3" } } },
+      });
+      expect(err).toContain("compatibility check failed");
+      expect(err).not.toContain("outcome is unknown");
+      expect(pair.slowAlpha!.toolCallValues()).toEqual([]);
+      console.log(`REAL_DAEMON_L3_SUMMARY PASS refused=pre-dispatch targetCalls=0 err=${JSON.stringify(err.slice(0, 160))}`);
+    }
+    await cleanupIsolatedResources();
+
+    // L4: head caller 0.20.2 -> base 258d1b63 serving on 0.19.1: pass-legacy with warn, CANARY seen once
+    {
+      const pair = await startCrossPair("cd-l4-a-", "cd-l4-b-", runtimeSpecB, runtimeSpecA, refA, baseRef, true);
+      const hello = await invokePlugin(pair.a, "cross-daemon.test-hello-trigger", { peer: pair.peerB });
+      expect(hello).toMatchObject({ result: "pass-legacy", paseo: "0.19.1", protocol: null });
+      const canary = `CANARY-L4-${randomUUID()}`;
+      const called = await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: "test-alpha", name: "alpha_echo", arguments: { value: canary } } },
+      }) as { result: { content: Array<{ text: string }> } };
+      expect(called.result.content[0]?.text).toBe(`ALPHA:${canary}`);
+      expect(pair.slowAlpha!.toolCallValues().filter((v) => v === canary)).toEqual([canary]);
+      const logs = await pluginLogLines(pair.homeA, runtimeSpecB);
+      expect(logs.some((line) => line.includes("older cross-daemon without carrier.hello"))).toBe(true);
+      console.log(`REAL_DAEMON_L4_SUMMARY PASS hello=pass-legacy warn=logged canaryCalls=1`);
+    }
+    await cleanupIsolatedResources();
+
+    // L6: head 0.19.1 -> head 0.20.2, stop peer B -> unavailable (not version-mismatch, not cached), restart B -> next call passes
+    {
+      const pair = await startCrossPair("cd-l6-a-", "cd-l6-b-", runtimeSpecA, runtimeSpecB, refA, refB, true);
+      const canary1 = `CANARY-L6-1-${randomUUID()}`;
+      await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: REAL_SHAPED_TARGET, name: "claim_item", arguments: { operation: "claim", note: canary1 }, expectedManifest: pair.shaped!.manifest } },
+      });
+      expect(pair.shaped!.calls().filter((c) => c.args.note === canary1)).toHaveLength(1);
+
+      await paseo(["daemon", "stop", "--home", pair.homeB], 15_000, runtimeSpecB);
+      await new Promise<void>((resolveExit) => {
+        if (pair.childB.exitCode !== null) { resolveExit(); return; }
+        pair.childB.once("exit", () => resolveExit());
+        setTimeout(() => { pair.childB.kill("SIGKILL"); resolveExit(); }, 5_000);
+      });
+
+      const canaryDown = `CANARY-L6-DOWN-${randomUUID()}`;
+      const downErr = await expectInvokeFailure(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: REAL_SHAPED_TARGET, name: "claim_item", arguments: { operation: "claim", note: canaryDown }, expectedManifest: pair.shaped!.manifest } },
+      });
+      expect(downErr).toMatch(/unavailable|deadline expired/);
+      expect(downErr).not.toContain("compatibility check failed");
+      expect(downErr).not.toContain("outcome is unknown");
+      expect(pair.shaped!.calls().filter((c) => c.args.note === canaryDown)).toHaveLength(0);
+
+      await startDaemon(pair.homeB, pair.portB, pair.envB, runtimeSpecB);
+      await waitFor(
+        async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", pair.homeB, "--json"], 15_000, runtimeSpecB)) as Array<{ status?: string }>,
+        (plugins) => plugins[0]?.status === "running",
+        `restarted cross-daemon plugin in ${pair.homeB}`,
+      );
+
+      const canary2 = `CANARY-L6-2-${randomUUID()}`;
+      const afterRestart = await invokePlugin(pair.a, "cross-daemon.test-target-trigger", {
+        peer: pair.peerB,
+        request: { kind: "tools/call", request: { target: REAL_SHAPED_TARGET, name: "claim_item", arguments: { operation: "claim", note: canary2 }, expectedManifest: pair.shaped!.manifest } },
+      }) as { manifest: string };
+      expect(afterRestart.manifest).toBe(pair.shaped!.manifest);
+      expect(pair.shaped!.calls().filter((c) => c.args.note === canary2)).toHaveLength(1);
+      console.log(`REAL_DAEMON_L6_SUMMARY PASS stopped=unavailable restart=pass canaryCalls=1`);
+    }
   }, 900_000);
 });

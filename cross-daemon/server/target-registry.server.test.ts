@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { createTargetExecutor, createTargetRegistry, targetManifestVersion, targetRelayHandler, TargetRegistryError, type TargetFetchResponse } from "./target-registry.server";
-import { RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
-import { createRelayCarrier, handleRelayCarrierRequest, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import { CROSS_DAEMON_PLUGIN_VERSION, RELAY_CARRIER_MAX_DEADLINE_MS, RELAY_CARRIER_PROTOCOL_VERSION } from "../shared/relay-carrier.shared";
+import { createRelayCarrier, createRelayCompatibilityCache, handleRelayCarrierRequest, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { createRemoteTargetClient } from "./target-registry.server";
 
 const tools = [{ name: "echo", description: "echoes", inputSchema: { type: "object" } }];
@@ -349,14 +349,16 @@ describe("laptop target registry and executor", () => {
     const h = setup({ maxResponseBytes: 280, onRequest: (q) => q.method === "tools/list"
       ? rpc(q.id, { tools })
       : (sends += 1, rpc(q.id, { content: [{ type: "text", text: "x".repeat(155) }] })) });
+    const relayPeer = { serverId: "peer-1", name: "peer", link: "https://relay.test/peer", password: "test-only-password" };
+    const cache = createRelayCompatibilityCache();
+    cache.setPass(JSON.stringify([relayPeer.serverId, "0.19.1", "0.19.1", CROSS_DAEMON_PLUGIN_VERSION, relayPeer.link]), relayPeer.serverId);
     const carrier = createRelayCarrier({
-      clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", log: () => {},
+      daemonVersion: "0.19.1", compatibilityCache: cache, log: () => {},
       clientFactory: { create: () => ({
-        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }),
+        connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ serverId: relayPeer.serverId, version: "0.19.1", features: { plugins: true } }),
         invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(h.executor)),
       }) },
     });
-    const relayPeer = { serverId: "peer-1", name: "peer", link: "https://relay.test/peer", password: "test-only-password" };
     await expect(carrier.call(relayPeer, "mcp.tools/call", request("tools/call"), { deadlineAt: Date.now() + 1000, mutating: true }))
       .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)" });
     expect(sends).toBe(1);
@@ -503,9 +505,11 @@ describe("laptop target registry and executor", () => {
       return rpc(q.id, q.method === "tools/list" ? { tools: list } : { content: [{ type: "text", text: url.includes("43124") ? "A" : "B" }] }, { sessionId: "two-targets" });
     };
     const executor = createTargetExecutor({ registry, fetch: fetch as never });
-    const factory: RelayCarrierClientFactory = { create: () => ({ connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ version: "0.19.1" }), invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(executor)) }) };
-    const carrier = createRelayCarrier({ clientSdkVersion: "0.19.1", daemonVersion: "0.19.1", clientFactory: factory, log: () => {} });
     const peer = { serverId: "srv_local", name: "local", link: "https://relay.test/peer" };
+    const cache = createRelayCompatibilityCache();
+    cache.setPass(JSON.stringify([peer.serverId, "0.19.1", "0.19.1", CROSS_DAEMON_PLUGIN_VERSION, peer.link]), peer.serverId);
+    const factory: RelayCarrierClientFactory = { create: () => ({ connect: async () => {}, close: async () => {}, getLastServerInfoMessage: () => ({ serverId: peer.serverId, version: "0.19.1", features: { plugins: true } }), invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(executor)) }) };
+    const carrier = createRelayCarrier({ daemonVersion: "0.19.1", compatibilityCache: cache, clientFactory: factory, log: () => {} });
     const remote = createRemoteTargetClient(carrier);
     await expect(remote.listTools(peer, "first", firstManifest)).resolves.toEqual({ manifest: firstManifest, result: { tools: first } });
     await expect(remote.callTool(peer, "second", "two")).resolves.toEqual({ manifest: secondManifest, result: { content: [{ type: "text", text: "B" }] } });
