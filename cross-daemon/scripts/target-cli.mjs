@@ -336,6 +336,7 @@ function parseConfig(value) {
 
 function configPath(stateDir) { return join(stateDir, "targets.json"); }
 function headerPath(stateDir) { return join(stateDir, "target-headers.json"); }
+function statusPath(stateDir) { return join(stateDir, "relay-status.json"); }
 
 function readConfig(stateDir) {
   return readConfigSnapshot(stateDir).config;
@@ -538,12 +539,26 @@ function parseCommon(args) {
 
 async function main(argv) {
   if (argv.length === 0 || has(argv, "--help")) {
-    console.log("usage: paseo-cross-daemon-target <register|discover|approve|enable|disable|remove|unlock|header> --state-dir DIR ...");
+    console.log("usage: paseo-cross-daemon-target <register|discover|approve|enable|disable|remove|status|unlock|header> --state-dir DIR ...");
     return;
   }
   const [command, ...args] = argv;
   const common = parseCommon(args);
   const file = configPath(common.stateDir);
+  if (command === "status") {
+    const snapshot = readOwnerJsonSnapshot(statusPath(common.stateDir), undefined);
+    if (snapshot.value === undefined) fail("no relay status recorded yet");
+    if (!isObject(snapshot.value) || !isObject(snapshot.value.local) || typeof snapshot.value.local.probe !== "string" || !isObject(snapshot.value.peers)) {
+      fail("relay status is invalid");
+    }
+    console.log(JSON.stringify(snapshot.value, null, 2));
+    const probeOk = snapshot.value.local.probe === "ok";
+    const anyPeerFailed = Object.values(snapshot.value.peers).some(
+      (peer) => !isObject(peer) || peer.result === "fail",
+    );
+    if (!probeOk || anyPeerFailed) process.exitCode = 1;
+    return;
+  }
   if (command === "unlock") {
     console.log(JSON.stringify({ ok: true, unlocked: unlock(common.stateDir) }));
     return;

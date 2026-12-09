@@ -21,6 +21,7 @@ import type { WebSocketFactory } from "@getpaseo/client/internal/daemon-client-t
 import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import type { Peer } from "../shared/cross-daemon.shared";
+import { CROSS_DAEMON_PLUGIN_VERSION } from "../shared/relay-carrier.shared";
 import { targetRegistrationConfigSchema } from "../shared/target-registry.shared";
 import { createPasswordSealer } from "./password-sealer.server";
 import { readDaemonSecretKey } from "./daemon-secret-key.server";
@@ -1577,6 +1578,98 @@ describe("real isolated-daemon cross-version compatibility (R2-C S2)", () => {
       expect(afterRestart.manifest).toBe(pair.shaped!.manifest);
       expect(pair.shaped!.calls().filter((c) => c.args.note === canary2)).toHaveLength(1);
       console.log(`REAL_DAEMON_L6_SUMMARY PASS stopped=unavailable restart=pass canaryCalls=1`);
+    }
+  }, 900_000);
+
+  it.skipIf(crossVersionSkipReason !== "")(`L5 same-home 0.19.1 -> 0.20.2 version-change alert, relay-status.json, and CLI status (with base fail-then-pass)${crossVersionSkipReason ? ` [skipped: ${crossVersionSkipReason}]` : ""}`, async () => {
+    const targetCliPath = resolve(pluginFolder, "scripts", "target-cli.mjs");
+
+    // L5 base (258d1b63): same-home restart 0.19.1 -> 0.20.2 emits no alert line and writes no relay-status.json.
+    {
+      const pair = await startCrossPair("cd-l5b-a-", "cd-l5b-b-", runtimeSpecA, runtimeSpecA, baseRef, baseRef, false);
+      await invokePlugin(pair.a, "cross-daemon.set-peers", { peers: [pair.peerB], answeredServerIds: [pair.b.serverId] });
+      await paseo(["daemon", "stop", "--home", pair.homeA], 15_000, runtimeSpecA);
+      await new Promise<void>((resolveExit) => {
+        if (pair.childA.exitCode !== null) { resolveExit(); return; }
+        pair.childA.once("exit", () => resolveExit());
+        setTimeout(() => { pair.childA.kill("SIGKILL"); resolveExit(); }, 5_000);
+      });
+      await startDaemon(pair.homeA, pair.portA, {}, runtimeSpecB);
+      await waitFor(
+        async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", pair.homeA, "--json"], 15_000, runtimeSpecB)) as Array<{ status?: string }>,
+        (plugins) => plugins[0]?.status === "running",
+        `base cross-daemon plugin on 0.20.2 in ${pair.homeA}`,
+      );
+      await new Promise((r) => setTimeout(r, 1_000));
+      const baseLogs = await pluginLogLines(pair.homeA, runtimeSpecB);
+      expect(baseLogs.some((line) => line.includes("recording Paseo") || line.includes("Paseo changed from"))).toBe(false);
+      expect(existsSync(resolve(pair.homeA, "plugin-data", "cross-daemon", "relay-status.json"))).toBe(false);
+      console.log("REAL_DAEMON_L5_BASE_SUMMARY FAIL-AS-EXPECTED alertLines=0 statusFile=false");
+      await cleanupIsolatedResources();
+    }
+
+    // L5 head: same-home 0.19.1 -> 0.20.2 with a reachable peer emits exact lines, writes 0600 relay-status.json, and CLI status exits 0.
+    {
+      const pair = await startCrossPair("cd-l5h-a-", "cd-l5h-b-", runtimeSpecA, runtimeSpecB, refA, refB, false);
+      const firstLine = "cross-daemon: recording Paseo 0.19.1; relay self-test: 0 passed, 0 failed, 0 unreachable";
+      await waitFor(
+        () => pluginLogLines(pair.homeA, runtimeSpecA),
+        (lines) => lines.some((line) => line.includes(firstLine)),
+        "initial 0.19.1 recording Paseo log line",
+      );
+      await invokePlugin(pair.a, "cross-daemon.set-peers", { peers: [pair.peerB], answeredServerIds: [pair.b.serverId] });
+      await paseo(["daemon", "stop", "--home", pair.homeA], 15_000, runtimeSpecA);
+      await new Promise<void>((resolveExit) => {
+        if (pair.childA.exitCode !== null) { resolveExit(); return; }
+        pair.childA.once("exit", () => resolveExit());
+        setTimeout(() => { pair.childA.kill("SIGKILL"); resolveExit(); }, 5_000);
+      });
+
+      await startDaemon(pair.homeA, pair.portA, {}, runtimeSpecB);
+      await waitFor(
+        async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", pair.homeA, "--json"], 15_000, runtimeSpecB)) as Array<{ status?: string }>,
+        (plugins) => plugins[0]?.status === "running",
+        `head cross-daemon plugin on 0.20.2 in ${pair.homeA}`,
+      );
+      const changedLine = "cross-daemon: Paseo changed from 0.19.1 to 0.20.2; relay self-test: 1 passed, 0 failed, 0 unreachable";
+      const logs = await waitFor(
+        () => pluginLogLines(pair.homeA, runtimeSpecB),
+        (lines) => lines.some((line) => line.includes(changedLine))
+          && lines.some((line) => /cross-daemon: Paseo version notification (sent|deduplicated|rate_limited|unavailable)/.test(line)),
+        "0.20.2 changed Paseo log line and notification outcome",
+      );
+
+      const stateDir = resolve(pair.homeA, "plugin-data", "cross-daemon");
+      const statusFile = resolve(stateDir, "relay-status.json");
+      expect(existsSync(statusFile)).toBe(true);
+      expect(statSync(statusFile).mode & 0o777).toBe(0o600);
+      const statusJson = JSON.parse(readFileSync(statusFile, "utf8")) as Record<string, unknown>;
+      expect(statusJson).toMatchObject({
+        previousPaseo: "0.19.1",
+        local: { paseo: "0.20.2", plugin: CROSS_DAEMON_PLUGIN_VERSION, probe: "ok" },
+        peers: {
+          [pair.b.serverId]: {
+            name: "peer-b",
+            paseo: "0.20.2",
+            result: "pass",
+            protocol: { min: 1, max: 1 },
+          },
+        },
+      });
+
+      const cliOut = await execFile(process.execPath, [targetCliPath, "status", "--state-dir", stateDir], {
+        maxBuffer: 1024 * 1024,
+        timeout: 15_000,
+      });
+      expect(JSON.parse(cliOut.stdout)).toEqual(statusJson);
+
+      const notifLine = logs.find((line) => /cross-daemon: Paseo version notification (sent|deduplicated|rate_limited|unavailable)/.test(line)) ?? "";
+      const notifResult = /notification (sent|deduplicated|rate_limited|unavailable)/.exec(notifLine)?.[1] ?? "unknown";
+      console.log(`REAL_DAEMON_L5_FIRST_LOG ${JSON.stringify(firstLine)}`);
+      console.log(`REAL_DAEMON_L5_CHANGED_LOG ${JSON.stringify(changedLine)}`);
+      console.log(`REAL_DAEMON_L5_NOTIFICATION_LOG ${JSON.stringify(notifLine.trim())}`);
+      console.log(`REAL_DAEMON_L5_SUMMARY PASS previous=0.19.1 current=0.20.2 peerResult=pass cliExit=0 mode=0600 notification=${notifResult}`);
+      await cleanupIsolatedResources();
     }
   }, 900_000);
 });

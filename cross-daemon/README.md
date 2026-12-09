@@ -119,6 +119,25 @@ the plugin loads (regardless of target-relay settings or test environment flags)
 `"allow-list"` restricts both daemons strictly to `verifiedPaseoVersions`; `"exact"` restricts to a
 single entry.
 
+### Version-change alert and relay status
+
+The plugin keeps an owner-only (`0600`) status snapshot in
+`$PASEO_HOME/plugin-data/cross-daemon/relay-status.json` with the local Paseo version, plugin
+version, local host probe status (`"ok"` or `"fail"`), `previousPaseo`, any single-per-session
+unverified-version warning, and each checked peer's latest self-test result (`pass`, `pass-legacy`,
+`fail`, or `unreachable`, plus negotiated protocol range and any warning or failure reason). Every
+self-test result updates this file.
+
+At plugin start, the plugin checks the current local Paseo version and host probe against the
+recorded `local.paseo` in `relay-status.json`. When no record exists yet, or when the local Paseo
+version differs from the recorded one, it self-tests all outbound-allowed peers, updates
+`relay-status.json`, logs the summary (`cross-daemon: recording Paseo <new>; relay self-test: ...`
+on first record, or `cross-daemon: Paseo changed from <old> to <new>; relay self-test: <n> passed, <m> failed, <k> unreachable`
+when changed), and sends a `server.notifications.send` alert (`key: "cross-daemon-paseo-version"`) if
+the host notification API is available (notification failures never block plugin startup). When
+the recorded local Paseo version is unchanged, the plugin refreshes `local` metadata without
+emitting an alert or notification.
+
 ### Rollout constraint
 
 Older `cross-daemon` releases before the capability gate still enforce an exact `0.19.1` version
@@ -465,8 +484,19 @@ against a malicious paired peer.
 
 The package ships `paseo-cross-daemon-target`, a local command that is the only supported writer for
 the registration file and sealed header store. It takes an isolated state directory and key file,
-and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, `unlock`, and
+and supports `register`, `discover`, `approve`, `enable`, `disable`, `remove`, `status`, `unlock`, and
 `header set|delete`.
+
+To inspect the daemon's recorded relay compatibility state, run:
+
+```bash
+paseo-cross-daemon-target status --state-dir <plugin-data-dir>
+```
+
+`status` validates that `relay-status.json` is an owner-only regular file and prints it to stdout.
+It exits `0` when `local.probe` is `"ok"` and no peer has `result === "fail"` (including when no
+peers exist or peers are `pass-legacy` or `unreachable`), and exits `1` otherwise. If no status
+file exists yet, it prints `no relay status recorded yet` and exits `1`.
 Discovery contacts only `http` or `https` targets whose exact host is `localhost`, `127.0.0.1`,
 or `[::1]`; userinfo, aliases such as `127.1`, wildcard addresses, and redirects are refused.
 Approval compares the exact

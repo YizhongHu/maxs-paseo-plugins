@@ -933,7 +933,7 @@ describe("R2-C S2 capability gate, session cache, and warning semantics", () => 
     expect({ helloCount, opCount }).toEqual({ helloCount: 4, opCount: 5 });
 
     // Plugin version change: cache miss, re-runs hello
-    pluginVersion = "0.11.0-relay.9";
+    pluginVersion = `${CROSS_DAEMON_PLUGIN_VERSION}-next`;
     await expect(makeCarrier().call(peer, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toEqual({ ok: 6 });
     expect({ helloCount, opCount }).toEqual({ helloCount: 5, opCount: 6 });
 

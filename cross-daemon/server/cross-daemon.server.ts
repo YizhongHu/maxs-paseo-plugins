@@ -34,13 +34,23 @@ import {
   createPeerDaemonClient,
   createRelayCarrier,
   createRelayCompatibilityCache,
+  formatLocalUnverifiedWarning,
   handleRelayCarrierRequest,
   relayCarrierErrorReply,
   RelayCarrierError,
   type RelayCarrierClientFactory,
   type RelayCarrierHandler,
   type RelayCarrierHostProbe,
+  type SelfTestObservation,
 } from "./relay-carrier.server";
+import {
+  readRelayStatus,
+  toRelayStatusPeer,
+  writeRelayStatus,
+  type RelayStatus,
+  type RelayStatusLocal,
+  type RelayStatusPeer,
+} from "./relay-status.server";
 import {
   CROSS_DAEMON_PLUGIN_VERSION,
   hasCarrierProtocolOverlap,
@@ -102,6 +112,34 @@ interface CrossDaemonDependencies {
   helloCacheTtlMs?: number;
 }
 
+async function sendVersionChangeNotification(
+  server: PluginServerContext,
+  versionLabel: string,
+  summary: string,
+): Promise<void> {
+  const notifications = Reflect.get(server as object, "notifications");
+  const send = typeof notifications === "object" && notifications !== null
+    ? Reflect.get(notifications, "send")
+    : undefined;
+  if (typeof send !== "function") {
+    console.info("cross-daemon: Paseo version notification unavailable");
+    return;
+  }
+  try {
+    const result: unknown = await Promise.resolve(send.call(notifications, {
+      title: `Paseo updated to ${versionLabel}`,
+      body: `cross-daemon relay check: ${summary}. Details: paseo plugin logs cross-daemon`,
+      key: "cross-daemon-paseo-version",
+    }));
+    const status = typeof result === "object" && result !== null && typeof Reflect.get(result, "status") === "string"
+      ? String(Reflect.get(result, "status"))
+      : "sent";
+    console.info(`cross-daemon: Paseo version notification ${status}`);
+  } catch (error) {
+    console.warn("cross-daemon: Paseo version notification failed", error instanceof Error ? error.message : String(error));
+  }
+}
+
 type RemoteTargetBinding = { peer?: Peer; peerSelector: string; target: string; manifest: RemoteTargetManifest["manifest"] };
 type RemoteTargetDiscoveryResult = { entry?: RemoteTargetManifest; terminal: boolean };
 type PendingRemoteTargetDiscovery = {
@@ -146,20 +184,78 @@ export function registerCrossDaemon(
   const compatibilityCache = createRelayCompatibilityCache(helloCacheTtlMs);
   const receiverWarnedVersions = new Set<string>();
   const activeCompatibility = compatibility ?? RELAY_COMPATIBILITY;
+  const activePluginVersion = pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION;
+  const startupTestedPeerIds = new Set<string>();
+  let stopped = false;
+  let statusWriteQueue: Promise<void> = Promise.resolve();
+  const enqueueStatusUpdate = (dir: string, update: (current: RelayStatus | undefined) => RelayStatus): Promise<void> => {
+    const next = statusWriteQueue.then(() => {
+      if (stopped) return;
+      const current = readRelayStatus(dir);
+      writeRelayStatus(dir, update(current));
+    });
+    statusWriteQueue = next.catch(() => {});
+    return next;
+  };
+  const resolveLocalDaemonVersion = async (): Promise<string | null> => {
+    if (process.env.PASEO_DAEMON_VERSION) return process.env.PASEO_DAEMON_VERSION;
+    try {
+      return (await ownDaemon()).version ?? null;
+    } catch {
+      return null;
+    }
+  };
+  let startupCheckPromise: Promise<void> = Promise.resolve();
+  const recordSelfTestObservation = async (observation: SelfTestObservation): Promise<void> => {
+    await startupCheckPromise;
+    if (stopped) return;
+    const dir = await stateDir;
+    if (stopped) return;
+    await enqueueStatusUpdate(dir, (current) => {
+      const local: RelayStatusLocal = {
+        paseo: observation.local.version,
+        plugin: activePluginVersion,
+        probe: observation.local.probe,
+        checkedAt: observation.checkedAt,
+        ...(observation.local.reason ? { reason: observation.local.reason } : {}),
+        ...(observation.local.warnUnverified ? { warnUnverified: true } : {}),
+        ...(observation.local.warning ? { warning: observation.local.warning } : {}),
+      };
+      const peerEntry = toRelayStatusPeer({
+        serverId: observation.peer.serverId,
+        name: observation.peer.name,
+        paseo: observation.outcome.paseo,
+        result: observation.outcome.result,
+        reason: observation.outcome.reason,
+        protocol: observation.outcome.protocol,
+        checkedAt: observation.checkedAt,
+        warnUnverified: observation.outcome.warnUnverified,
+        warning: observation.outcome.warning,
+      });
+      return {
+        local,
+        previousPaseo: current?.previousPaseo ?? null,
+        peers: {
+          ...(current?.peers ?? {}),
+          [observation.peer.serverId]: peerEntry,
+        },
+      };
+    });
+  };
   const relayCarrier = createRelayCarrier({
     ...(clientFactory ? { clientFactory } : {}),
     ...(compatibility ? { compatibility } : {}),
     ...(hostProbe ? { hostProbe } : {}),
     compatibilityCache,
-    pluginVersion: pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION,
-    resolveDaemonVersion: async () => process.env.PASEO_DAEMON_VERSION || ((await ownDaemon()).version ?? null),
+    pluginVersion: activePluginVersion,
+    resolveDaemonVersion: resolveLocalDaemonVersion,
+    onSelfTest: recordSelfTestObservation,
   });
   let testPeer: Peer | undefined;
   const remoteTargetBindings = new Map<string, RemoteTargetBinding>();
   const pendingRemoteTargetDiscoveries = new Map<string, PendingRemoteTargetDiscovery>();
   let invalidatedRemoteTargetKeys = new Set<string>();
   let remoteTargetGeneration = 0;
-  let stopped = false;
   let remoteTargetAbort = new AbortController();
   const pruneRemoteTargetCache = async (next: CrossDaemonSettings | null, generation: number) => {
     if (stopped || generation !== remoteTargetGeneration) return;
@@ -361,7 +457,7 @@ export function registerCrossDaemon(
     pendingRemoteTargetDiscoveries.set(key, pending);
     return pending;
   };
-  const refreshRemoteTargets = async (waitForDiscovery = true): Promise<RemoteTargetManifest[]> => {
+  const refreshRemoteTargets = async (waitForDiscovery = true, initialStartup = false): Promise<RemoteTargetManifest[]> => {
     const switchedOn = switchedOnSettings(await settings.read());
     if (!switchedOn) {
       invalidateRemoteTargets(null);
@@ -374,11 +470,17 @@ export function registerCrossDaemon(
     const peers = withPeerPasswords(opened.peers.read(), opened.peerPasswords.read());
     const deadlineAt = waitForDiscovery ? Date.now() + REMOTE_TARGET_DISCOVERY_BUDGET_MS : 0;
     if (!remoteTargetClient && !waitForDiscovery) {
+      if (initialStartup) {
+        await startupCheckPromise;
+        if (stopped) return [];
+      }
       const startupPeers = new Map<string, Peer>();
       for (const selection of switchedOn.remoteTargets) {
         if (invalidatedRemoteTargetKeys.has(remoteTargetPairKey(selection.peer, selection.target))) continue;
         const peer = peers.find((candidate) => candidate.serverId === selection.peer || candidate.name === selection.peer);
-        if (peer && isPeerAllowed(switchedOn, peer.serverId, "outbound")) startupPeers.set(peer.serverId, peer);
+        if (peer && isPeerAllowed(switchedOn, peer.serverId, "outbound") && !(initialStartup && startupTestedPeerIds.has(peer.serverId))) {
+          startupPeers.set(peer.serverId, peer);
+        }
       }
       await Promise.all([...startupPeers.values()].map(async (peer) => {
         const result = await relayCarrier.selfTest(peer).catch(() => undefined);
@@ -454,9 +556,9 @@ export function registerCrossDaemon(
         compatibility: activeCompatibility,
         hostProbe,
       });
-      if (localCompat.warnUnverified && !receiverWarnedVersions.has(localCompat.version)) {
+      if (localCompat.warnUnverified && !receiverWarnedVersions.has(localCompat.version) && !compatibilityCache.hasWarned(`local:${localCompat.version}`)) {
         receiverWarnedVersions.add(localCompat.version);
-        console.warn(`cross-daemon: Paseo ${localCompat.version} on this daemon is not on the verified list (${activeCompatibility.verifiedPaseoVersions.join(", ")}); self-test passed, continuing`);
+        console.warn(formatLocalUnverifiedWarning(localCompat.version, activeCompatibility.verifiedPaseoVersions));
       }
     } catch (error) {
       const code = error instanceof RelayCarrierError ? error.code : "unavailable";
@@ -679,8 +781,115 @@ export function registerCrossDaemon(
     return { peers: peers.read().map((peer) => ({ serverId: peer.serverId, name: peer.name, password: passwordSource(peer) })) };
   });
 
+  const runStartupVersionCheck = async (signal: AbortSignal): Promise<void> => {
+    const [dir, opened, settingsState, resolvedVersion] = await Promise.all([
+      stateDir,
+      stores,
+      settings.read(),
+      resolveLocalDaemonVersion(),
+    ]);
+    if (stopped || signal.aborted) return;
+    const checkedAt = new Date().toISOString();
+    let localStatus: RelayStatusLocal;
+    try {
+      const localCompat = await assertLocalRelayCarrierCompatibility({
+        daemonVersion: resolvedVersion,
+        compatibility: activeCompatibility,
+        hostProbe,
+      });
+      localStatus = {
+        paseo: localCompat.version,
+        plugin: activePluginVersion,
+        probe: "ok",
+        checkedAt,
+        ...(localCompat.warnUnverified
+          ? {
+              warnUnverified: true,
+              warning: formatLocalUnverifiedWarning(localCompat.version, activeCompatibility.verifiedPaseoVersions),
+            }
+          : {}),
+      };
+    } catch (error) {
+      localStatus = {
+        paseo: resolvedVersion,
+        plugin: activePluginVersion,
+        probe: "fail",
+        checkedAt,
+        reason: error instanceof RelayCarrierError ? (error.reason ?? error.message) : (error instanceof Error ? error.message : String(error)),
+      };
+    }
+    if (stopped || signal.aborted) return;
+    const existing = readRelayStatus(dir);
+    if (existing && existing.local.paseo === localStatus.paseo) {
+      await enqueueStatusUpdate(dir, (current) => ({
+        local: localStatus,
+        previousPaseo: current?.previousPaseo ?? existing.previousPaseo,
+        peers: current?.peers ?? existing.peers,
+      }));
+      return;
+    }
+
+    const switchedOnValues = switchedOnSettings(settingsState);
+    const storedPeers = withPeerPasswords(opened.peers.read(), opened.peerPasswords.read());
+    const outboundPeers = switchedOnValues !== null
+      ? storedPeers.filter((peer) => isPeerAllowed(switchedOnValues, peer.serverId, "outbound"))
+      : [];
+    const testedEntries = await Promise.all(outboundPeers.map(async (peer) => {
+      startupTestedPeerIds.add(peer.serverId);
+      const result = await relayCarrier.selfTest(peer, { signal, skipStatusUpdate: true });
+      return [
+        peer.serverId,
+        toRelayStatusPeer({
+          serverId: peer.serverId,
+          name: peer.name,
+          paseo: result.paseo,
+          result: result.result,
+          reason: result.reason,
+          protocol: result.protocol,
+          checkedAt: new Date().toISOString(),
+          warnUnverified: result.warnUnverified,
+          warning: result.warning,
+        }),
+      ] as const;
+    }));
+    if (stopped || signal.aborted) return;
+
+    const testedPeers: Record<string, RelayStatusPeer> = Object.fromEntries(testedEntries);
+    let passed = 0;
+    let failed = 0;
+    let unreachable = 0;
+    for (const [, peerStatus] of testedEntries) {
+      if (peerStatus.result === "pass" || peerStatus.result === "pass-legacy") passed += 1;
+      else if (peerStatus.result === "fail") failed += 1;
+      else unreachable += 1;
+    }
+
+    await enqueueStatusUpdate(dir, () => ({
+      local: localStatus,
+      previousPaseo: existing?.local.paseo ?? null,
+      peers: testedPeers,
+    }));
+    if (stopped || signal.aborted) return;
+
+    const summary = `${passed} passed, ${failed} failed, ${unreachable} unreachable`;
+    const versionLabel = localStatus.paseo ?? "unknown";
+    const alertLine = existing
+      ? `cross-daemon: Paseo changed from ${existing.local.paseo ?? "unknown"} to ${versionLabel}; relay self-test: ${summary}`
+      : `cross-daemon: recording Paseo ${versionLabel}; relay self-test: ${summary}`;
+    console.info(alertLine);
+    if (localStatus.warnUnverified && localStatus.warning && localStatus.paseo && !compatibilityCache.hasWarned(`local:${localStatus.paseo}`) && !receiverWarnedVersions.has(localStatus.paseo)) {
+      receiverWarnedVersions.add(localStatus.paseo);
+      compatibilityCache.markWarned(`local:${localStatus.paseo}`, "");
+      console.warn(localStatus.warning);
+    }
+    await sendVersionChangeNotification(server, versionLabel, summary);
+  };
+
   dropPeersNotAllowed().catch((error: unknown) => console.error("cross-daemon: could not drop peers at start", error));
   refreshConfiguredTargets().catch((error: unknown) => console.error("cross-daemon: could not load target registrations", error));
+  const startupAbort = new AbortController();
+  startupCheckPromise = runStartupVersionCheck(startupAbort.signal)
+    .catch((error: unknown) => console.error("cross-daemon: startup relay version check failed", error));
   const unsubscribe = settings.subscribe(async (state) => {
     const switchedOn = switchedOnSettings(state);
     invalidateRemoteTargets(switchedOn);
@@ -689,9 +898,10 @@ export function registerCrossDaemon(
     await dropPeersNotAllowed();
     void refreshRemoteTargets(false).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
   });
-  void refreshRemoteTargets(false).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
+  void refreshRemoteTargets(false, true).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
   return async () => {
     stopped = true;
+    startupAbort.abort();
     compatibilityCache.clear();
     invalidateRemoteTargets(null);
     unsubscribe();

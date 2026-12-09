@@ -499,4 +499,74 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     expect(JSON.parse(result.stdout).unlocked).toBe(true);
     expect(readFileSync(victim, "utf8")).toBe("keep\n");
   });
+
+  it("reports relay status exit codes, stdout JSON, missing status, and owner-only checks", async () => {
+    const s = state();
+    mkdirSync(s.stateDir, { recursive: true, mode: 0o700 });
+
+    const missing = await run(["status", ...common(s)]);
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toContain("no relay status recorded yet");
+
+    const statusFile = join(s.stateDir, "relay-status.json");
+    const okStatus = {
+      local: { paseo: "0.20.2", plugin: "0.11.0-relay.9", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
+      previousPaseo: "0.19.1",
+      peers: {
+        srv_ok: { name: "ok-peer", paseo: "0.19.1", result: "pass", protocol: { min: 1, max: 1 }, checkedAt: "2026-12-08T00:00:00.000Z" },
+      },
+    };
+    writeFileSync(statusFile, JSON.stringify(okStatus, null, 2), { mode: 0o600 });
+    const ok = await run(["status", ...common(s)]);
+    expect(ok.code).toBe(0);
+    expect(JSON.parse(ok.stdout)).toEqual(okStatus);
+
+    const legacyAndUnreachable = {
+      ...okStatus,
+      peers: {
+        srv_legacy: { name: "legacy-peer", paseo: "0.19.1", result: "pass-legacy", protocol: null, checkedAt: "2026-12-08T00:00:00.000Z" },
+        srv_down: { name: "down-peer", paseo: null, result: "unreachable", reason: "ECONNREFUSED", protocol: null, checkedAt: "2026-12-08T00:00:00.000Z" },
+      },
+    };
+    writeFileSync(statusFile, JSON.stringify(legacyAndUnreachable, null, 2), { mode: 0o600 });
+    const nonFail = await run(["status", ...common(s)]);
+    expect(nonFail.code).toBe(0);
+    expect(JSON.parse(nonFail.stdout)).toEqual(legacyAndUnreachable);
+
+    const peerFail = {
+      ...okStatus,
+      peers: {
+        srv_bad: { name: "bad-peer", paseo: "0.18.0", result: "fail", reason: "older than minimum", protocol: null, checkedAt: "2026-12-08T00:00:00.000Z" },
+      },
+    };
+    writeFileSync(statusFile, JSON.stringify(peerFail, null, 2), { mode: 0o600 });
+    const failedPeer = await run(["status", ...common(s)]);
+    expect(failedPeer.code).toBe(1);
+    expect(JSON.parse(failedPeer.stdout)).toEqual(peerFail);
+
+    const probeFail = {
+      local: { paseo: "0.18.0", plugin: "0.11.0-relay.9", probe: "fail", reason: "older than minimum", checkedAt: "2026-12-08T00:00:00.000Z" },
+      previousPaseo: null,
+      peers: {},
+    };
+    writeFileSync(statusFile, JSON.stringify(probeFail, null, 2), { mode: 0o600 });
+    const failedProbe = await run(["status", ...common(s)]);
+    expect(failedProbe.code).toBe(1);
+    expect(JSON.parse(failedProbe.stdout)).toEqual(probeFail);
+
+    chmodSync(statusFile, 0o644);
+    const unsafePerm = await run(["status", ...common(s)]);
+    expect(unsafePerm.code).toBe(1);
+    expect(unsafePerm.stdout).toBe("");
+
+    chmodSync(statusFile, 0o600);
+    const replacement = join(s.root, "replacement-status.json");
+    writeFileSync(replacement, JSON.stringify(okStatus), { mode: 0o600 });
+    unlinkSync(statusFile);
+    symlinkSync(replacement, statusFile);
+    const symlinked = await run(["status", ...common(s)]);
+    expect(symlinked.code).toBe(1);
+    expect(symlinked.stdout).toBe("");
+  });
 });

@@ -4,7 +4,7 @@ import { peerSchema } from "./cross-daemon.shared";
 import compatibilityJson from "./relay-compatibility.json";
 import { targetCallRequestSchema, targetListRequestSchema } from "./target-registry.shared";
 
-export const CROSS_DAEMON_PLUGIN_VERSION = "0.11.0-relay.8" as const;
+export const CROSS_DAEMON_PLUGIN_VERSION = "0.11.0-relay.9" as const;
 export const RELAY_CARRIER_MAX_REQUEST_BYTES = 256 * 1024;
 // Four MiB payloads pass with headroom; the eight MiB measurement remains the typed boundary case.
 export const RELAY_CARRIER_MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 64 * 1024;

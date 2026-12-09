@@ -243,6 +243,7 @@ export interface RelayCarrierOptions {
   peerPluginId?: string;
   log?: (message: string) => void;
   warn?: (message: string) => void;
+  onSelfTest?: (observation: SelfTestObservation) => void | Promise<void>;
 }
 
 export interface RelayCarrierCallOptions {
@@ -693,6 +694,14 @@ function evaluateHelloOutcome({
   };
 }
 
+export function formatLocalUnverifiedWarning(version: string, verifiedPaseoVersions: readonly string[]): string {
+  return `cross-daemon: Paseo ${version} on this daemon is not on the verified list (${verifiedPaseoVersions.join(", ")}); self-test passed, continuing`;
+}
+
+export function formatPeerUnverifiedWarning(peerName: string, version: string, verifiedPaseoVersions: readonly string[]): string {
+  return `cross-daemon: Paseo ${version} on peer ${peerName} is not on the verified list (${verifiedPaseoVersions.join(", ")}); self-test passed, continuing`;
+}
+
 export function createRelayCarrier(options: RelayCarrierOptions = {}) {
   const clientFactory = options.clientFactory ?? defaultClientFactory;
   const timeoutMs = Math.min(Math.max(0, options.timeoutMs ?? 30_000), RELAY_CARRIER_MAX_DEADLINE_MS);
@@ -708,6 +717,19 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
   const warn = options.warn ?? ((message) => {
     if (options.log) options.log(message);
     else console.warn(message);
+  });
+
+  const notifySelfTest = async (observation: SelfTestObservation): Promise<void> => {
+    if (!options.onSelfTest) return;
+    await Promise.resolve().then(() => options.onSelfTest!(observation)).catch(() => {});
+  };
+
+  const localObservationFromCheck = (localCheck: LocalCompatibilityResult, compat: RelayCompatibility): SelfTestLocalObservation => ({
+    version: localCheck.version,
+    probe: "ok",
+    ...(localCheck.warnUnverified
+      ? { warnUnverified: true, warning: formatLocalUnverifiedWarning(localCheck.version, compat.verifiedPaseoVersions) }
+      : {}),
   });
 
   const emitWarnOnce = (sessionKey: string, peerServerId: string, message: string) => {
@@ -735,14 +757,14 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       emitWarnOnce(
         `peer:${sessionKey}`,
         peer.serverId,
-        `cross-daemon: Paseo ${peerVersion} on peer ${peer.name} is not on the verified list (${compatibility.verifiedPaseoVersions.join(", ")}); self-test passed, continuing`,
+        formatPeerUnverifiedWarning(peer.name, peerVersion, compatibility.verifiedPaseoVersions),
       );
     }
     if (localCheck.warnUnverified) {
       emitWarnOnce(
         `local:${localCheck.version}`,
         peer.serverId,
-        `cross-daemon: Paseo ${localCheck.version} on this daemon is not on the verified list (${compatibility.verifiedPaseoVersions.join(", ")}); self-test passed, continuing`,
+        formatLocalUnverifiedWarning(localCheck.version, compatibility.verifiedPaseoVersions),
       );
     }
   };
@@ -892,7 +914,25 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       if (remaining() <= 0) throw expiredError();
       const serverInfo = client.getLastServerInfoMessage();
       callOptions.onServerInfo?.(serverInfo);
-      const peerInfoCheck = checkPeerServerInfo(peer, serverInfo, requestId);
+      let peerInfoCheck: { version: string; warnUnverified: boolean };
+      try {
+        peerInfoCheck = checkPeerServerInfo(peer, serverInfo, requestId);
+      } catch (error) {
+        if (operation !== RELAY_CARRIER_HELLO_OPERATION && error instanceof RelayCarrierError && error.code === "version-mismatch") {
+          await notifySelfTest({
+            peer,
+            outcome: {
+              result: "fail",
+              paseo: serverInfo?.version ?? null,
+              protocol: null,
+              reason: error.reason ?? error.message,
+            },
+            local: localObservationFromCheck(localCheck, compatibility),
+            checkedAt: new Date(now()).toISOString(),
+          });
+        }
+        throw error;
+      }
 
       if (operation !== RELAY_CARRIER_HELLO_OPERATION) {
         const { passKey, failKey, sessionKey } = compatibilitySessionKeys(peer, peerInfoCheck.version, localCheck.version, pluginVersion);
@@ -940,6 +980,19 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
               clientError: helloError,
             });
           }
+          if (helloOutcome.result === "pass" && peerInfoCheck.warnUnverified) {
+            helloOutcome = {
+              ...helloOutcome,
+              warnUnverified: true,
+              warning: formatPeerUnverifiedWarning(peer.name, peerInfoCheck.version, compatibility.verifiedPaseoVersions),
+            };
+          }
+          await notifySelfTest({
+            peer,
+            outcome: helloOutcome,
+            local: localObservationFromCheck(localCheck, compatibility),
+            checkedAt: new Date(now()).toISOString(),
+          });
           if (helloOutcome.result === "fail") {
             const reason = helloOutcome.reason ?? "relay self-test failed";
             cache.setFail(failKey, peer.serverId, reason);
@@ -1007,9 +1060,20 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       serverInfo: RelayCarrierServerInfo | null;
       remoteError?: { code: RelayCarrierErrorCode; executionStarted: boolean };
     } = { serverInfo: null };
+    let localCheck: LocalCompatibilityResult | undefined;
+
+    const recordOutcome = async (outcome: SelfTestPeerResult, local: SelfTestLocalObservation) => {
+      if (selfTestOptions.skipStatusUpdate) return;
+      await notifySelfTest({
+        peer,
+        outcome,
+        local,
+        checkedAt: new Date(now()).toISOString(),
+      });
+    };
 
     try {
-      const localCheck = await assertLocalRelayCarrierCompatibility({ ...options, ...selfTestOptions, compatibility: localCompatibility });
+      localCheck = await assertLocalRelayCarrierCompatibility({ ...options, ...selfTestOptions, compatibility: localCompatibility });
       const rawReply = await call(
         peer,
         RELAY_CARRIER_HELLO_OPERATION,
@@ -1024,7 +1088,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       );
       const { serverInfo } = observation;
       const peerVersion = serverInfo?.version ?? "unknown";
-      const outcome = evaluateHelloOutcome({
+      let outcome = evaluateHelloOutcome({
         peer,
         peerVersion,
         serverInfo,
@@ -1034,13 +1098,21 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
       });
       if (outcome.result === "pass") {
         const peerEval = evaluatePaseoVersion(peerVersion, { peerName: peer.name }, localCompatibility);
+        const peerWarnUnverified = peerEval.ok && peerEval.warnUnverified;
+        if (peerWarnUnverified) {
+          outcome = {
+            ...outcome,
+            warnUnverified: true,
+            warning: formatPeerUnverifiedWarning(peer.name, peerVersion, localCompatibility.verifiedPaseoVersions),
+          };
+        }
         const { passKey, failKey, sessionKey } = compatibilitySessionKeys(peer, peerVersion, localCheck.version, pluginVersion);
         cache.clearFail(failKey);
         cache.setPass(passKey, peer.serverId, now());
         emitSessionWarnings(
           peer,
           peerVersion,
-          peerEval.ok && peerEval.warnUnverified,
+          peerWarnUnverified,
           localCheck,
           false,
           sessionKey,
@@ -1049,10 +1121,25 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         const { failKey } = compatibilitySessionKeys(peer, serverInfo.version, localCheck.version, pluginVersion);
         cache.setFail(failKey, peer.serverId, outcome.reason ?? "relay self-test failed");
       }
+      await recordOutcome(outcome, localObservationFromCheck(localCheck, localCompatibility));
       return outcome;
     } catch (error) {
       const { serverInfo, remoteError } = observation;
       const peerPaseo = serverInfo?.version ?? null;
+      const resolvedLocalVersion = localCheck?.version ?? (
+        options.daemonVersion !== undefined
+          ? options.daemonVersion
+          : options.resolveDaemonVersion
+            ? await Promise.resolve(options.resolveDaemonVersion()).catch(() => null)
+            : readLocalDaemonVersion()
+      );
+      const localObservation: SelfTestLocalObservation = localCheck
+        ? localObservationFromCheck(localCheck, localCompatibility)
+        : {
+            version: resolvedLocalVersion,
+            probe: "fail",
+            reason: error instanceof RelayCarrierError ? (error.reason ?? error.message) : (error instanceof Error ? error.message : String(error)),
+          };
       if (remoteError) {
         const outcome = evaluateHelloOutcome({
           peer,
@@ -1064,7 +1151,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
           remoteError,
         });
         if (outcome.result === "pass-legacy" && peerPaseo !== null) {
-          const localVersion = (options.daemonVersion ?? (options.resolveDaemonVersion ? await options.resolveDaemonVersion() : readLocalDaemonVersion())) ?? "unknown";
+          const localVersion = resolvedLocalVersion ?? "unknown";
           if (parseSemver(localVersion) !== null) {
             const localEval = evaluatePaseoVersion(localVersion, "this daemon", localCompatibility);
             const { passKey, failKey, sessionKey } = compatibilitySessionKeys(peer, peerPaseo, localVersion, pluginVersion);
@@ -1075,7 +1162,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
             }
           }
         } else if (outcome.result === "fail" && peerPaseo !== null && parseSemver(peerPaseo) !== null) {
-          const localVersion = (options.daemonVersion ?? (options.resolveDaemonVersion ? await options.resolveDaemonVersion() : readLocalDaemonVersion())) ?? "unknown";
+          const localVersion = resolvedLocalVersion ?? "unknown";
           if (parseSemver(localVersion) !== null) {
             const { failKey } = compatibilitySessionKeys(peer, peerPaseo, localVersion, pluginVersion);
             cache.setFail(failKey, peer.serverId, outcome.reason ?? "relay self-test failed");
@@ -1083,17 +1170,22 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         } else if (outcome.result === "unreachable") {
           cache.invalidatePeer(peer.serverId);
         }
+        await recordOutcome(outcome, localObservation);
         return outcome;
       }
       if (error instanceof RelayCarrierError && (error.code === "version-mismatch" || error.code === "malformed" || error.code === "oversize")) {
         const reason = error.code === "oversize"
           ? `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: reply was not a valid hello`
           : error.reason ?? error.message;
-        return { result: "fail", paseo: peerPaseo, protocol: null, reason };
+        const outcome: SelfTestPeerResult = { result: "fail", paseo: peerPaseo, protocol: null, reason };
+        await recordOutcome(outcome, localObservation);
+        return outcome;
       }
       cache.invalidatePeer(peer.serverId);
       const errorMessage = error instanceof Error ? error.message : String(error);
-      return { result: "unreachable", paseo: peerPaseo, protocol: null, reason: errorMessage };
+      const outcome: SelfTestPeerResult = { result: "unreachable", paseo: peerPaseo, protocol: null, reason: errorMessage };
+      await recordOutcome(outcome, localObservation);
+      return outcome;
     }
   };
 
@@ -1131,12 +1223,30 @@ export interface SelfTestPeerResult {
   protocol: RelayCarrierProtocolRange | null;
   reason?: string;
   reply?: RelayCarrierHelloReply;
+  warnUnverified?: boolean;
+  warning?: string;
+}
+
+export interface SelfTestLocalObservation {
+  version: string | null;
+  probe: "ok" | "fail";
+  reason?: string;
+  warnUnverified?: boolean;
+  warning?: string;
+}
+
+export interface SelfTestObservation {
+  peer: Peer;
+  outcome: SelfTestPeerResult;
+  local: SelfTestLocalObservation;
+  checkedAt: string;
 }
 
 export interface SelfTestPeerOptions extends RelayCarrierOptions {
   deadlineMs?: number;
   signal?: AbortSignal;
   verifiedPaseoVersions?: readonly string[];
+  skipStatusUpdate?: boolean;
 }
 
 export async function selfTestPeer(peer: Peer, options: SelfTestPeerOptions = {}): Promise<SelfTestPeerResult> {
