@@ -511,7 +511,7 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
 
     const statusFile = join(s.stateDir, "relay-status.json");
     const okStatus = {
-      local: { paseo: "0.20.2", plugin: "0.11.0-relay.9", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
+      local: { paseo: "0.20.2", plugin: "0.11.0-relay.10", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
       previousPaseo: "0.19.1",
       peers: {
         srv_ok: { name: "ok-peer", paseo: "0.19.1", result: "pass", protocol: { min: 1, max: 1 }, checkedAt: "2026-12-08T00:00:00.000Z" },
@@ -546,7 +546,7 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     expect(JSON.parse(failedPeer.stdout)).toEqual(peerFail);
 
     const probeFail = {
-      local: { paseo: "0.18.0", plugin: "0.11.0-relay.9", probe: "fail", reason: "older than minimum", checkedAt: "2026-12-08T00:00:00.000Z" },
+      local: { paseo: "0.18.0", plugin: "0.11.0-relay.10", probe: "fail", reason: "older than minimum", checkedAt: "2026-12-08T00:00:00.000Z" },
       previousPaseo: null,
       peers: {},
     };
@@ -554,6 +554,28 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     const failedProbe = await run(["status", ...common(s)]);
     expect(failedProbe.code).toBe(1);
     expect(JSON.parse(failedProbe.stdout)).toEqual(probeFail);
+
+    for (const invalidResult of ["unknown", "ok", "", null, 123]) {
+      const unknownPeer = {
+        ...okStatus,
+        peers: {
+          srv_bad: { name: "unknown-peer", paseo: "0.20.2", result: invalidResult, protocol: null, checkedAt: "2026-12-08T00:00:00.000Z" },
+        },
+      };
+      writeFileSync(statusFile, JSON.stringify(unknownPeer, null, 2), { mode: 0o600 });
+      const res = await run(["status", ...common(s)]);
+      expect(res.code).toBe(1);
+      expect(JSON.parse(res.stdout)).toEqual(unknownPeer);
+    }
+
+    const nonObjectPeer = {
+      ...okStatus,
+      peers: { srv_bad: "pass" },
+    };
+    writeFileSync(statusFile, JSON.stringify(nonObjectPeer, null, 2), { mode: 0o600 });
+    const badShapeRes = await run(["status", ...common(s)]);
+    expect(badShapeRes.code).toBe(1);
+    expect(JSON.parse(badShapeRes.stdout)).toEqual(nonObjectPeer);
 
     chmodSync(statusFile, 0o644);
     const unsafePerm = await run(["status", ...common(s)]);

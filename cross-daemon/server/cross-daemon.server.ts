@@ -110,11 +110,12 @@ interface CrossDaemonDependencies {
   hostProbe?: RelayCarrierHostProbe;
   clientFactory?: RelayCarrierClientFactory;
   helloCacheTtlMs?: number;
+  relayServerNameDigest?: (key: string) => string;
 }
 
 async function sendVersionChangeNotification(
   server: PluginServerContext,
-  versionLabel: string,
+  title: string,
   summary: string,
 ): Promise<void> {
   const notifications = Reflect.get(server as object, "notifications");
@@ -127,7 +128,7 @@ async function sendVersionChangeNotification(
   }
   try {
     const result: unknown = await Promise.resolve(send.call(notifications, {
-      title: `Paseo updated to ${versionLabel}`,
+      title,
       body: `cross-daemon relay check: ${summary}. Details: paseo plugin logs cross-daemon`,
       key: "cross-daemon-paseo-version",
     }));
@@ -177,17 +178,19 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion, compatibility, hostProbe, clientFactory, helloCacheTtlMs }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion, compatibility, hostProbe, clientFactory, helloCacheTtlMs, relayServerNameDigest }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
   const compatibilityCache = createRelayCompatibilityCache(helloCacheTtlMs);
   const receiverWarnedVersions = new Set<string>();
+  const warnedToolNameBudgets = new Set<string>();
   const activeCompatibility = compatibility ?? RELAY_COMPATIBILITY;
   const activePluginVersion = pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION;
   const startupTestedPeerIds = new Set<string>();
   let stopped = false;
   let statusWriteQueue: Promise<void> = Promise.resolve();
+  let observationWriteQueue: Promise<void> = Promise.resolve();
   const enqueueStatusUpdate = (dir: string, update: (current: RelayStatus | undefined) => RelayStatus): Promise<void> => {
     const next = statusWriteQueue.then(() => {
       if (stopped) return;
@@ -206,41 +209,44 @@ export function registerCrossDaemon(
     }
   };
   let startupCheckPromise: Promise<void> = Promise.resolve();
-  const recordSelfTestObservation = async (observation: SelfTestObservation): Promise<void> => {
-    await startupCheckPromise;
-    if (stopped) return;
-    const dir = await stateDir;
-    if (stopped) return;
-    await enqueueStatusUpdate(dir, (current) => {
-      const local: RelayStatusLocal = {
-        paseo: observation.local.version,
-        plugin: activePluginVersion,
-        probe: observation.local.probe,
-        checkedAt: observation.checkedAt,
-        ...(observation.local.reason ? { reason: observation.local.reason } : {}),
-        ...(observation.local.warnUnverified ? { warnUnverified: true } : {}),
-        ...(observation.local.warning ? { warning: observation.local.warning } : {}),
-      };
-      const peerEntry = toRelayStatusPeer({
-        serverId: observation.peer.serverId,
-        name: observation.peer.name,
-        paseo: observation.outcome.paseo,
-        result: observation.outcome.result,
-        reason: observation.outcome.reason,
-        protocol: observation.outcome.protocol,
-        checkedAt: observation.checkedAt,
-        warnUnverified: observation.outcome.warnUnverified,
-        warning: observation.outcome.warning,
+  const recordSelfTestObservation = (observation: SelfTestObservation): Promise<void> => {
+    const queued = Promise.all([startupCheckPromise, observationWriteQueue]).then(async () => {
+      if (stopped) return;
+      const dir = await stateDir;
+      if (stopped) return;
+      await enqueueStatusUpdate(dir, (current) => {
+        const local: RelayStatusLocal = {
+          paseo: observation.local.version,
+          plugin: activePluginVersion,
+          probe: observation.local.probe,
+          checkedAt: observation.checkedAt,
+          ...(observation.local.reason ? { reason: observation.local.reason } : {}),
+          ...(observation.local.warnUnverified ? { warnUnverified: true } : {}),
+          ...(observation.local.warning ? { warning: observation.local.warning } : {}),
+        };
+        const peerEntry = toRelayStatusPeer({
+          serverId: observation.peer.serverId,
+          name: observation.peer.name,
+          paseo: observation.outcome.paseo,
+          result: observation.outcome.result,
+          reason: observation.outcome.reason,
+          protocol: observation.outcome.protocol,
+          checkedAt: observation.checkedAt,
+          warnUnverified: observation.outcome.warnUnverified,
+          warning: observation.outcome.warning,
+        });
+        return {
+          local,
+          previousPaseo: current?.previousPaseo ?? null,
+          peers: {
+            ...(current?.peers ?? {}),
+            [observation.peer.serverId]: peerEntry,
+          },
+        };
       });
-      return {
-        local,
-        previousPaseo: current?.previousPaseo ?? null,
-        peers: {
-          ...(current?.peers ?? {}),
-          [observation.peer.serverId]: peerEntry,
-        },
-      };
     });
+    observationWriteQueue = queued.catch(() => {});
+    return queued;
   };
   const relayCarrier = createRelayCarrier({
     ...(clientFactory ? { clientFactory } : {}),
@@ -558,10 +564,11 @@ export function registerCrossDaemon(
       });
       if (localCompat.warnUnverified && !receiverWarnedVersions.has(localCompat.version) && !compatibilityCache.hasWarned(`local:${localCompat.version}`)) {
         receiverWarnedVersions.add(localCompat.version);
+        compatibilityCache.markWarned(`local:${localCompat.version}`, "");
         console.warn(formatLocalUnverifiedWarning(localCompat.version, activeCompatibility.verifiedPaseoVersions));
       }
     } catch (error) {
-      const code = error instanceof RelayCarrierError ? error.code : "unavailable";
+      const code = error instanceof RelayCarrierError ? error.code : "version-mismatch";
       const detail = error instanceof RelayCarrierError ? error.message : String(error);
       console.error(`cross-daemon: ${detail}`);
       return relayCarrierErrorReply(requestId, code, "relay carrier compatibility check failed");
@@ -685,18 +692,31 @@ export function registerCrossDaemon(
       return {};
     }
   };
+  const warnAgentInjection = (message: string) => {
+    if (message.includes("tool-name limit")) {
+      if (warnedToolNameBudgets.has(message)) return;
+      if (warnedToolNameBudgets.size >= 512) {
+        const oldest = warnedToolNameBudgets.values().next().value;
+        if (oldest !== undefined) warnedToolNameBudgets.delete(oldest);
+      }
+      warnedToolNameBudgets.add(message);
+    }
+    console.warn(message);
+  };
   const prepareAgentRequest = async (request: PluginBeforeRequests["agent.create"], providerMetadata: ProviderMetadata = {}): Promise<PluginBeforeRequests["agent.create"]> => {
     try {
       const { launch, toolNames, targetProxy } = await toolServer;
       const targetServers: InjectedTargetServer[] = [];
       const manifests = await refreshRemoteTargets();
-      const { names, skipped } = assignRelayServerNames(manifests);
+      const { names, skipped } = assignRelayServerNames(manifests, relayServerNameDigest);
       for (const { entry, serverName } of skipped) {
         console.warn(`cross-daemon: remote target ${entry.target} was not injected: its server name ${serverName} matches another remote target's`);
       }
+      const injectedKeys = new Set<string>();
       for (const entry of manifests) {
         const serverName = names.get(entry.key);
-        if (!serverName) continue;
+        if (!serverName || injectedKeys.has(entry.key)) continue;
+        injectedKeys.add(entry.key);
         try {
           const proxyPath = targetProxy(entry.key, entry.manifest.tools, entry.manifest.version);
           if (!isToolProxyReady(proxyPath)) {
@@ -714,7 +734,7 @@ export function registerCrossDaemon(
           console.warn(`cross-daemon: remote target ${entry.target} proxy installation failed; no server was injected`);
         }
       }
-      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers, providerMetadata) };
+      return { ...request, config: withCrossDaemonTools(request.config, launch, toolNames, targetServers, providerMetadata, warnAgentInjection) };
     } catch {
       return request;
     }
@@ -882,7 +902,8 @@ export function registerCrossDaemon(
       compatibilityCache.markWarned(`local:${localStatus.paseo}`, "");
       console.warn(localStatus.warning);
     }
-    await sendVersionChangeNotification(server, versionLabel, summary);
+    const notificationTitle = existing ? `Paseo updated to ${versionLabel}` : `Paseo ${versionLabel} recorded`;
+    await sendVersionChangeNotification(server, notificationTitle, summary);
   };
 
   dropPeersNotAllowed().catch((error: unknown) => console.error("cross-daemon: could not drop peers at start", error));

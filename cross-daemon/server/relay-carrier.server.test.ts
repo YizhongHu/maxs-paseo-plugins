@@ -1084,4 +1084,142 @@ describe("R2-C S2 capability gate, session cache, and warning semantics", () => 
     await expect(carrier.call(peer, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
     expect(warnings).toHaveLength(2);
   });
+
+  it("caches client-side completed bad replies in selfTest as FAIL and clears on recovery", async () => {
+    for (const mode of ["malformed", "oversize"] as const) {
+      let bad = true;
+      let helloCount = 0;
+      let targetCalls = 0;
+      const cache = createRelayCompatibilityCache(60_000);
+      const carrier = createRelayCarrier({
+        daemonVersion: "0.19.1",
+        compatibilityCache: cache,
+        log: () => {},
+        clientFactory: fakeFactory(async (_p, _m, input) => {
+          const req = input as { operation: string; requestId: string; payload: { nonce?: string } };
+          if (req.operation !== RELAY_CARRIER_HELLO_OPERATION) {
+            targetCalls += 1;
+            return handleRelayCarrierRequest(input, () => "ok");
+          }
+          helloCount += 1;
+          if (bad && mode === "malformed") {
+            return { malformed: true };
+          }
+          if (bad && mode === "oversize") {
+            return {
+              status: "ok",
+              protocolVersion: RELAY_CARRIER_PROTOCOL_VERSION,
+              requestId: req.requestId,
+              payload: {
+                nonce: req.payload.nonce,
+                serverId: peer.serverId,
+                protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                paseo: "0.19.1",
+                operations: ["x".repeat(RELAY_CARRIER_MAX_RESPONSE_BYTES + 1)],
+              },
+            };
+          }
+          return handleRelayCarrierRequest(input, (helloReq) => {
+            const parsed = relayCarrierHelloRequestSchema.parse(helloReq.payload);
+            return {
+              nonce: parsed.nonce,
+              serverId: peer.serverId,
+              protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+              plugin: CROSS_DAEMON_PLUGIN_VERSION,
+              paseo: "0.19.1",
+              operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+            };
+          });
+        }, "0.19.1", { autoHello: false }),
+      });
+
+      const first = await carrier.selfTest(peer);
+      expect(first.result, mode).toBe("fail");
+      await expect(carrier.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false }))
+        .rejects.toMatchObject({ code: "version-mismatch", executionStarted: false });
+      expect(helloCount, mode).toBe(1);
+      expect(targetCalls, mode).toBe(0);
+
+      bad = false;
+      await expect(carrier.selfTest(peer)).resolves.toMatchObject({ result: "pass" });
+      await expect(carrier.call(peer, "echo", null, { deadlineAt: Date.now() + 1000, mutating: false })).resolves.toBe("ok");
+      expect(targetCalls, mode).toBe(1);
+    }
+  });
+
+  it("does not re-arm local unverified warnings for another peer when invalidatePeer runs on the first peer", async () => {
+    const peerA = { serverId: "peer-a", name: "alpha", link: "https://relay.test/a", password: "pw-a" };
+    const peerB = { serverId: "peer-b", name: "beta", link: "https://relay.test/b", password: "pw-b" };
+    const warnings: string[] = [];
+    const cache = createRelayCompatibilityCache(5_000);
+    let nowMs = 1_000;
+    const factory: RelayCarrierClientFactory = {
+      create: (config) => {
+        const currentPeer = config.url === peerA.link ? peerA : peerB;
+        return {
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId: currentPeer.serverId, version: "0.21.0", features: { plugins: true } }),
+          invokePluginRpc: async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+            if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+              const req = relayCarrierHelloRequestSchema.parse(request.payload);
+              return {
+                nonce: req.nonce,
+                serverId: currentPeer.serverId,
+                protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                paseo: "0.21.0",
+                operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+              };
+            }
+            return "ok";
+          }),
+        };
+      },
+    };
+    const carrier = createRelayCarrier({
+      daemonVersion: "0.21.0",
+      compatibilityCache: cache,
+      helloCacheTtlMs: 5_000,
+      now: () => nowMs,
+      warn: (m) => warnings.push(m),
+      log: () => {},
+      clientFactory: factory,
+    });
+
+    await expect(carrier.call(peerA, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
+    await expect(carrier.call(peerB, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
+    expect(warnings.filter((w) => w.includes("on this daemon"))).toHaveLength(1);
+    expect(warnings.filter((w) => w.includes("on peer alpha"))).toHaveLength(1);
+    expect(warnings.filter((w) => w.includes("on peer beta"))).toHaveLength(1);
+
+    carrier.invalidatePeer(peerA.serverId);
+    nowMs += 10_000;
+    await expect(carrier.call(peerB, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
+    expect(warnings.filter((w) => w.includes("on this daemon"))).toHaveLength(1);
+    expect(warnings.filter((w) => w.includes("on peer beta"))).toHaveLength(1);
+
+    await expect(carrier.call(peerA, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
+    expect(warnings.filter((w) => w.includes("on this daemon"))).toHaveLength(1);
+    expect(warnings.filter((w) => w.includes("on peer alpha"))).toHaveLength(2);
+
+    carrier.clearCache();
+    await expect(carrier.call(peerB, "echo", null, { deadlineAt: nowMs + 1000, mutating: false })).resolves.toBe("ok");
+    expect(warnings.filter((w) => w.includes("on this daemon"))).toHaveLength(2);
+  });
+
+  it("does not block relayCarrier.call on a slow onSelfTest callback", async () => {
+    let releaseSelfTest!: () => void;
+    const blockedSelfTest = new Promise<void>((resolve) => { releaseSelfTest = resolve; });
+    const carrier = createRelayCarrier({
+      daemonVersion: "0.19.1",
+      clientFactory: fakeFactory(async (_p, _m, input) => handleRelayCarrierRequest(input, () => "fast-ok")),
+      onSelfTest: async () => { await blockedSelfTest; },
+      log: () => {},
+    });
+    await expect(carrier.call(peer, "echo", null, { deadlineAt: Date.now() + 200, mutating: false }))
+      .resolves.toBe("fast-ok");
+    releaseSelfTest();
+  });
 });

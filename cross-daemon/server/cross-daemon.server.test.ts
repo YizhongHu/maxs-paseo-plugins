@@ -41,6 +41,7 @@ import { readRelayStatus, relayStatusPath, writeRelayStatus } from "./relay-stat
 import { REMOTE_TARGET_DISCOVERY_BACKOFF_MS, REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 import { targetProxyFileName } from "./tool-proxy.server";
 import { relayServerName } from "./relay-server-name.server";
+import { prepareIsolatedGeminiHome } from "./relay-carrier.real-daemon.test-support";
 
 const relayName = (peer: string, target: string) => relayServerName(remoteTargetKey(peer, target), target);
 
@@ -71,6 +72,7 @@ type RelayTestOptions = {
   notifications?: { send: (input: { title: string; body: string; key?: string }) => unknown };
   /** Replaces the daemon config read seen by the agent.create hook only. */
   agentCreateConfig?: () => Promise<{ config: Record<string, unknown> }>;
+  relayServerNameDigest?: (key: string) => string;
 };
 // The `agents.providers` shape a Paseo 0.19.1 daemon returns: antigravity is a built-in plugin provider with no `extends`.
 const realProviders = {
@@ -165,6 +167,7 @@ function startPlugin(
     hostProbe: relayOptions.hostProbe,
     clientFactory: relayOptions.clientFactory,
     helloCacheTtlMs: relayOptions.helloCacheTtlMs,
+    relayServerNameDigest: relayOptions.relayServerNameDigest,
     ...(targetRegistry ? { targetRegistry } : {}),
   });
   stops.push(async () => {
@@ -1741,15 +1744,23 @@ describe("R2-C S3 Paseo version-change alert and relay-status.json", () => {
         [peerBlocked.serverId]: { version: "0.19.1", mode: "pass" },
       }, seenFirst);
 
+      const firstNotify = vi.fn(async () => ({ status: "sent", notificationId: "n-first" }));
       startPlugin(firstSettings, [peerPass, peerBlocked], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, {
         daemonVersion: "0.19.1",
         pluginVersion: "0.11.0-relay.8",
         hostProbe: () => ({}),
         clientFactory: firstFactory,
+        notifications: { send: firstNotify },
       });
 
       await vi.waitFor(() => expect(readRelayStatus(sharedStateDir)).toBeDefined());
+      await vi.waitFor(() => expect(firstNotify).toHaveBeenCalledTimes(1));
       await vi.waitFor(() => expect(infoSpy.mock.calls.flat().join("\n")).toContain("cross-daemon: recording Paseo 0.19.1; relay self-test: 1 passed, 0 failed, 0 unreachable"));
+      expect(firstNotify).toHaveBeenCalledWith({
+        title: "Paseo 0.19.1 recorded",
+        body: "cross-daemon relay check: 1 passed, 0 failed, 0 unreachable. Details: paseo plugin logs cross-daemon",
+        key: "cross-daemon-paseo-version",
+      });
       expect(seenFirst).toEqual([peerPass.serverId]);
       expect(statSync(relayStatusPath(sharedStateDir)).mode & 0o777).toBe(0o600);
       expect(readRelayStatus(sharedStateDir)).toMatchObject({
@@ -1979,5 +1990,247 @@ describe("R2-C S3 Paseo version-change alert and relay-status.json", () => {
       infoSpy.mockRestore();
       warnSpy.mockRestore();
     }
+  });
+
+  it("does not stall concurrent calls while startup version-change self-test awaits a slow peer", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const previousEcho = process.env.PASEO_CROSS_DAEMON_TEST_ECHO;
+    process.env.PASEO_CROSS_DAEMON_TEST_ECHO = "1";
+    let releaseSlowPeer!: () => void;
+    const slowPeerGate = new Promise<void>((resolve) => { releaseSlowPeer = resolve; });
+    try {
+      const slowPeer = makeTestPeer("peer-slow", "slow-startup");
+      const healthyPeer = makeTestPeer("peer-ok", "healthy-call");
+      const sharedDir = join(makeTempDir("cd-s3-nonblock-"), "cross-daemon");
+      mkdirSync(sharedDir, { recursive: true });
+      writeFileSync(join(sharedDir, "peers.json"), JSON.stringify([slowPeer]));
+
+      let slowConnectEntered!: () => void;
+      const slowConnecting = new Promise<void>((resolve) => { slowConnectEntered = resolve; });
+
+      const factory: RelayCarrierClientFactory = {
+        create: (config) => {
+          const key = config.e2ee?.daemonPublicKeyB64 ?? "";
+          const serverId = key.startsWith("pk_") ? key.slice(3) : "unknown";
+          return {
+            connect: async () => {
+              if (serverId === slowPeer.serverId) {
+                slowConnectEntered();
+                await slowPeerGate;
+              }
+            },
+            close: async () => {},
+            getLastServerInfoMessage: () => ({ serverId, version: "0.20.2", features: { plugins: true } }),
+            invokePluginRpc: async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+              if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+                const req = relayCarrierHelloRequestSchema.parse(request.payload);
+                return {
+                  nonce: req.nonce,
+                  serverId,
+                  protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                  plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                  paseo: "0.20.2",
+                  operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+                };
+              }
+              return { operation: request.operation, payload: request.payload, mutating: request.mutating, serverId };
+            }),
+          };
+        },
+      };
+
+      const plugin = startPlugin(on, [slowPeer], Promise.resolve(sharedDir), true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.20.2",
+        hostProbe: () => ({}),
+        clientFactory: factory,
+      });
+
+      await slowConnecting;
+      // Concurrent call to another healthy peer completes immediately while startupCheckPromise is still blocked.
+      const started = Date.now();
+      await expect(plugin.call("cross-daemon.test-relay-trigger", { peer: healthyPeer, payload: { ping: 1 } }))
+        .resolves.toEqual({ operation: "echo", payload: { ping: 1 }, mutating: false, serverId: healthyPeer.serverId });
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(readRelayStatus(sharedDir)).toBeUndefined();
+
+      releaseSlowPeer();
+      await vi.waitFor(() => {
+        const status = readRelayStatus(sharedDir);
+        expect(status?.peers[slowPeer.serverId]?.result).toBe("pass");
+        expect(status?.peers[healthyPeer.serverId]?.result).toBe("pass");
+      });
+    } finally {
+      releaseSlowPeer?.();
+      if (previousEcho === undefined) delete process.env.PASEO_CROSS_DAEMON_TEST_ECHO;
+      else process.env.PASEO_CROSS_DAEMON_TEST_ECHO = previousEcho;
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("maps non-RelayCarrierError receiver local probe failures to version-mismatch instead of unavailable", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const plugin = startPlugin(on, [], undefined, true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.19.1",
+        hostProbe: () => { throw new Error("host sdk import exploded"); },
+      });
+      const nonce = "0123456789abcdef0123456789abcdef";
+      await expect(plugin.call("cross-daemon.relay", {
+        protocolVersion: 1,
+        requestId: randomUUID(),
+        operation: RELAY_CARRIER_HELLO_OPERATION,
+        deadlineMs: 1000,
+        mutating: false,
+        payload: { nonce, protocol: RELAY_CARRIER_PROTOCOL_RANGE },
+      })).resolves.toMatchObject({
+        status: "error",
+        error: { code: "version-mismatch", message: "relay carrier compatibility check failed", executionStarted: false },
+      });
+
+      const outcome = await selfTestPeer(
+        { serverId: "srv_tower", name: "tower", link: "https://relay.test/tower" },
+        {
+          daemonVersion: "0.19.1",
+          hostProbe: () => ({}),
+          log: () => {},
+          clientFactory: {
+            create: () => ({
+              connect: async () => {},
+              close: async () => {},
+              getLastServerInfoMessage: () => ({ serverId: "srv_tower", version: "0.19.1", features: { plugins: true } }),
+              invokePluginRpc: async (_p, _m, input) => plugin.call("cross-daemon.relay", input),
+            }),
+          },
+        },
+      );
+      expect(outcome.result).toBe("fail");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("registerCrossDaemon agent injection polish", () => {
+  it("logs skip warning on unresolved relay server name collision through registerCrossDaemon", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const tools = [{ name: "lookup", inputSchema: { type: "object" } }];
+      const manifest = targetManifestVersion(tools);
+      const client: RemoteTargetClient = {
+        listTools: async () => ({ manifest, result: { tools } }),
+        callTool: async () => ({ manifest, result: { content: [] } }),
+      };
+      const plugin = startPlugin(
+        ready({
+          enabled: true,
+          remoteTargets: [
+            { peer: tower.serverId, target: "work-item-tracker" },
+            { peer: mac.serverId, target: "work-item-tracker" },
+          ],
+        }),
+        [tower, mac],
+        undefined,
+        true,
+        testDaemonKey,
+        undefined,
+        registerCrossDaemon,
+        {
+          remoteTargetClient: client,
+          relayServerNameDigest: () => "a".repeat(64),
+        },
+      );
+      const created = await plugin.createAgent({ provider: "claude", cwd: "/repo" }) as {
+        config: { mcpServers?: Record<string, { args?: string[] }>; toolPolicy?: { preapproved?: { server: string; tool: string }[] } };
+      };
+      const expectedName = `relay-work-item-tr-${"a".repeat(16)}`;
+      expect(Object.keys(created.config.mcpServers ?? {})).toEqual(["cross-daemon", expectedName]);
+      expect(created.config.mcpServers?.[expectedName]?.args?.[0]).toContain(
+        targetProxyFileName(remoteTargetKey(tower.serverId, "work-item-tracker")),
+      );
+      const skipWarns = warnSpy.mock.calls.flat().filter((line) => String(line).includes("was not injected: its server name"));
+      expect(skipWarns).toEqual([
+        `cross-daemon: remote target work-item-tracker was not injected: its server name ${expectedName} matches another remote target's`,
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("warn-once deduplicates repeated tool-name budget warnings per plugin session", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const overlong = "manage_plan_documents_with_an_intentionally_overlong_name_xy";
+      const tools = [{ name: overlong, inputSchema: { type: "object" } }];
+      const manifest = targetManifestVersion(tools);
+      const client: RemoteTargetClient = {
+        listTools: async () => ({ manifest, result: { tools } }),
+        callTool: async () => ({ manifest, result: { content: [] } }),
+      };
+      const firstPlugin = startPlugin(
+        ready({ enabled: true, remoteTargets: [{ peer: tower.serverId, target: "work-item-tracker" }] }),
+        [tower],
+        undefined,
+        true,
+        testDaemonKey,
+        undefined,
+        registerCrossDaemon,
+        { remoteTargetClient: client },
+      );
+
+      await firstPlugin.createAgent({ provider: "antigravity", cwd: "/repo" });
+      await firstPlugin.createAgent({ provider: "antigravity", cwd: "/repo" });
+      await firstPlugin.createAgent({ provider: "opencode", cwd: "/repo" });
+      await firstPlugin.createAgent({ provider: "opencode", cwd: "/repo" });
+
+      const budgetWarns = warnSpy.mock.calls.flat().map(String).filter((line) => line.includes("tool-name limit"));
+      expect(budgetWarns).toHaveLength(2);
+      expect(budgetWarns[0]).toContain("antigravity tool-name limit 64");
+      expect(budgetWarns[1]).toContain("opencode tool-name limit 64");
+
+      // A new plugin instance starts with a fresh warn-once cache.
+      warnSpy.mockClear();
+      const reloadedPlugin = startPlugin(
+        ready({ enabled: true, remoteTargets: [{ peer: tower.serverId, target: "work-item-tracker" }] }),
+        [tower],
+        undefined,
+        true,
+        testDaemonKey,
+        undefined,
+        registerCrossDaemon,
+        { remoteTargetClient: client },
+      );
+      await reloadedPlugin.createAgent({ provider: "antigravity", cwd: "/repo" });
+      expect(warnSpy.mock.calls.flat().map(String).filter((line) => line.includes("tool-name limit"))).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("isolates antigravity test home MCP config from global servers", () => {
+    const sourceHome = makeTempDir("cd-agy-src-");
+    const destHome = makeTempDir("cd-agy-dst-");
+    mkdirSync(join(sourceHome, ".gemini", "config"), { recursive: true });
+    mkdirSync(join(sourceHome, ".gemini", "antigravity-cli", "mcp"), { recursive: true });
+    writeFileSync(
+      join(sourceHome, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "global-server": { command: "echo" }, "cross-daemon": { command: "echo" } } }),
+    );
+    writeFileSync(join(sourceHome, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify({ model: "test" }));
+    writeFileSync(join(sourceHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "synthetic-token");
+
+    const isolated = prepareIsolatedGeminiHome(destHome, sourceHome);
+    expect(isolated.agyHome).toBe(destHome);
+    expect(isolated.agyRoot).toBe(join(destHome, ".gemini", "antigravity-cli"));
+    expect(isolated.env).toEqual({
+      HOME: destHome,
+      ANTIGRAVITY_HOME: join(destHome, ".gemini", "antigravity-cli"),
+      ANTIGRAVITY_APP_DATA_DIR: join(destHome, ".gemini", "antigravity-cli"),
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    });
+    expect(JSON.parse(readFileSync(join(destHome, ".gemini", "config", "mcp_config.json"), "utf8"))).toEqual({ mcpServers: {} });
+    expect(readFileSync(join(destHome, ".gemini", "antigravity-cli", "settings.json"), "utf8")).toBe(JSON.stringify({ model: "test" }));
+    expect(readFileSync(join(destHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8")).toBe("synthetic-token");
+    expect(existsSync(join(destHome, ".gemini", "antigravity-cli", "mcp"))).toBe(true);
+    expect(existsSync(join(destHome, ".gemini", "antigravity-cli", "log"))).toBe(true);
   });
 });

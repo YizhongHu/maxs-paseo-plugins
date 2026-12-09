@@ -266,10 +266,10 @@ update that adds a tool, do not see the new tools.
 Codex does not pass `PASEO_AGENT_ID` to MCP servers, so a message from a Codex agent cannot say
 which agent sent it, and the receiver cannot reply to it.
 
-
 ### Relay server names
 
-A remote target's server is named `relay-<slug>-<h8>`, at most 27 characters:
+Normally a remote target's server is named `relay-<slug>-<h8>`, at most 27 characters (or up to 35
+characters when expanded to 16 hex digits on a collision):
 
 - `slug` is the target's registration name with every character outside `[A-Za-z0-9_-]` replaced by
   `_`, cut to 12 characters, with trailing `-` and `_` removed. A target name with none of those
@@ -279,8 +279,9 @@ A remote target's server is named `relay-<slug>-<h8>`, at most 27 characters:
   matches its proxy file. Different peers serving the same target get different names.
 
 For example, `work-item-tracker` on one peer becomes `relay-work-item-tr-f1de8c51`. If two selected
-targets get the same name in one agent, both use 16 hex digits instead. If they still match, the
-first in `remoteTargets` order keeps the name and the other is not injected, with a warning.
+targets get the same short name in one agent, both use 16 hex digits instead (`relay-<slug>-<h16>`,
+at most 35 characters). If they still match, the first in `remoteTargets` order keeps the name and
+the other is not injected, with a warning.
 
 Providers build each tool's full name from the server name and the tool name, and cap its length:
 
@@ -291,11 +292,11 @@ Providers build each tool's full name from the server name and the tool name, an
 | Antigravity | `mcp_<server>_<tool>` | 64, `[a-zA-Z0-9_-]` only | tool dropped |
 | OpenCode, custom ACP | as Antigravity (not measured) | 64, `[a-zA-Z0-9_-]` only | depends on the model API |
 
-With a 27-character server name, tool names up to 32 characters fit Antigravity and up to 94 fit
+With the normal 27-character server name, tool names up to 32 characters fit Antigravity and up to 94 fit
 Claude and Codex. When a tool's full name breaks the rule of the agent's provider, the plugin still
-injects it unchanged, and agent creation goes on, but it logs one warning per server, naming the
-target, server, provider, limit and each such tool with its full-name length. Read it with
-`paseo plugin logs cross-daemon`.
+injects it unchanged, and agent creation goes on, but it logs one warning per server (deduplicated per
+plugin session), naming the target, server, provider, limit and each such tool with its full-name
+length. Read it with `paseo plugin logs cross-daemon`.
 
 If the agent already has an MCP server with a relay server's name, the plugin keeps the agent's
 server, adds no approvals for it, and logs a warning.
@@ -494,9 +495,9 @@ paseo-cross-daemon-target status --state-dir <plugin-data-dir>
 ```
 
 `status` validates that `relay-status.json` is an owner-only regular file and prints it to stdout.
-It exits `0` when `local.probe` is `"ok"` and no peer has `result === "fail"` (including when no
-peers exist or peers are `pass-legacy` or `unreachable`), and exits `1` otherwise. If no status
-file exists yet, it prints `no relay status recorded yet` and exits `1`.
+It exits `0` when `local.probe` is `"ok"` and every peer's `result` is `pass`, `pass-legacy`, or
+`unreachable` (including when no peers exist), and exits `1` otherwise (including unrecognized peer
+results). If no status file exists yet, it prints `no relay status recorded yet` and exits `1`.
 Discovery contacts only `http` or `https` targets whose exact host is `localhost`, `127.0.0.1`,
 or `[::1]`; userinfo, aliases such as `127.1`, wildcard addresses, and redirects are refused.
 Approval compares the exact
