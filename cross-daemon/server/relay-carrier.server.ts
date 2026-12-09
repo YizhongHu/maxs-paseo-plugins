@@ -763,7 +763,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
     if (localCheck.warnUnverified) {
       emitWarnOnce(
         `local:${localCheck.version}`,
-        peer.serverId,
+        "",
         formatLocalUnverifiedWarning(localCheck.version, compatibility.verifiedPaseoVersions),
       );
     }
@@ -919,7 +919,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         peerInfoCheck = checkPeerServerInfo(peer, serverInfo, requestId);
       } catch (error) {
         if (operation !== RELAY_CARRIER_HELLO_OPERATION && error instanceof RelayCarrierError && error.code === "version-mismatch") {
-          await notifySelfTest({
+          void notifySelfTest({
             peer,
             outcome: {
               result: "fail",
@@ -987,7 +987,7 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
               warning: formatPeerUnverifiedWarning(peer.name, peerInfoCheck.version, compatibility.verifiedPaseoVersions),
             };
           }
-          await notifySelfTest({
+          void notifySelfTest({
             peer,
             outcome: helloOutcome,
             local: localObservationFromCheck(localCheck, compatibility),
@@ -1177,6 +1177,10 @@ export function createRelayCarrier(options: RelayCarrierOptions = {}) {
         const reason = error.code === "oversize"
           ? `relay self-test with ${peer.name} (Paseo ${peerPaseo ?? "unknown"}) failed: reply was not a valid hello`
           : error.reason ?? error.message;
+        if (localCheck && peerPaseo !== null && parseSemver(peerPaseo) !== null) {
+          const { failKey } = compatibilitySessionKeys(peer, peerPaseo, localCheck.version, pluginVersion);
+          cache.setFail(failKey, peer.serverId, reason);
+        }
         const outcome: SelfTestPeerResult = { result: "fail", paseo: peerPaseo, protocol: null, reason };
         await recordOutcome(outcome, localObservation);
         return outcome;

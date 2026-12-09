@@ -554,7 +554,7 @@ async function main(argv) {
     console.log(JSON.stringify(snapshot.value, null, 2));
     const probeOk = snapshot.value.local.probe === "ok";
     const anyPeerFailed = Object.values(snapshot.value.peers).some(
-      (peer) => !isObject(peer) || peer.result === "fail",
+      (peer) => !isObject(peer) || !["pass", "pass-legacy", "unreachable"].includes(peer.result),
     );
     if (!probeOk || anyPeerFailed) process.exitCode = 1;
     return;

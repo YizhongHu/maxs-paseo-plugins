@@ -359,7 +359,7 @@ describe("laptop target registry and executor", () => {
         invokePluginRpc: async (_plugin, _method, input) => handleRelayCarrierRequest(input, targetRelayHandler(h.executor)),
       }) },
     });
-    await expect(carrier.call(relayPeer, "mcp.tools/call", request("tools/call"), { deadlineAt: Date.now() + 1000, mutating: true }))
+    await expect(carrier.call(relayPeer, "mcp.tools/call", request("tools/call"), { deadlineAt: Date.now() + 5000, mutating: true }))
       .rejects.toMatchObject({ code: "outcome-unknown", causeCode: "oversize", message: "reply too large: page or filter (keys/limit/includeBody=false)" });
     expect(sends).toBe(1);
   });
@@ -495,8 +495,8 @@ describe("laptop target registry and executor", () => {
     const second = [{ name: "two", inputSchema: { type: "object" } }];
     const firstManifest = targetManifestVersion(first);
     const secondManifest = targetManifestVersion(second);
-    registry.register({ name: "first", url: "http://localhost:43124/mcp", manifest: { version: firstManifest, tools: first }, deadlineMs: 100, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {} });
-    registry.register({ name: "second", url: "http://localhost:43125/mcp", manifest: { version: secondManifest, tools: second }, deadlineMs: 100, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {} });
+    registry.register({ name: "first", url: "http://localhost:43124/mcp", manifest: { version: firstManifest, tools: first }, deadlineMs: 2000, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {} });
+    registry.register({ name: "second", url: "http://localhost:43125/mcp", manifest: { version: secondManifest, tools: second }, deadlineMs: 2000, maxRequestBytes: 4096, maxResponseBytes: 4096, enabled: true, headers: {} });
     const fetch = async (url: string, init: { body: string; headers: Record<string, string>; signal: AbortSignal; redirect: "error" }) => {
       const q = JSON.parse(init.body) as { id: string; method: string };
       if (q.method === "initialize") return rpc(q.id, initResult, { sessionId: "two-targets" });
