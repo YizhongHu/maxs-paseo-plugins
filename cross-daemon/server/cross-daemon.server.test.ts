@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
@@ -37,6 +37,7 @@ import { TARGET_CONFIG_FILE, TARGET_CONFIG_VERSION } from "./target-config-file.
 import { writePrivateJson } from "./private-json.server";
 import { createRemoteTargetClient, createTargetExecutor, createTargetRegistry, targetManifestVersion, type RemoteTargetClient, type TargetExecutor, type TargetRegistry } from "./target-registry.server";
 import { readRemoteTargetManifests, remoteTargetKey, remoteTargetManifestsPath } from "./remote-target-manifests.server";
+import { readRelayStatus, relayStatusPath, writeRelayStatus } from "./relay-status.server";
 import { REMOTE_TARGET_DISCOVERY_BACKOFF_MS, REMOTE_TARGET_DISCOVERY_BUDGET_MS } from "./cross-daemon.server";
 import { targetProxyFileName } from "./tool-proxy.server";
 import { relayServerName } from "./relay-server-name.server";
@@ -60,12 +61,14 @@ const off = ready({ enabled: false }, "r2");
 const invalid: State = { status: "invalid", revision: "r3", error: "schema version 9 is newer" };
 type RelayTestOptions = {
   daemonVersion?: string | null;
+  pluginVersion?: string;
   compatibility?: RelayCompatibility;
   hostProbe?: RelayCarrierHostProbe;
   clientFactory?: RelayCarrierClientFactory;
   helloCacheTtlMs?: number;
   relayHandler?: RelayCarrierHandler;
   remoteTargetClient?: RemoteTargetClient;
+  notifications?: { send: (input: { title: string; body: string; key?: string }) => unknown };
   /** Replaces the daemon config read seen by the agent.create hook only. */
   agentCreateConfig?: () => Promise<{ config: Record<string, unknown> }>;
 };
@@ -137,6 +140,7 @@ function startPlugin(
     registerProvider: () => {},
     on: () => () => {},
     before: (name: string, hook: (input: { request: unknown }) => unknown) => hooks.set(name, hook),
+    ...(relayOptions.notifications ? { notifications: relayOptions.notifications } : {}),
   } as unknown as PluginServerContext;
   const reachedPeers: Peer[] = [];
   const dispose = register(server, { readOwnPeer: async (relayOn: boolean) => (relayOn ? tower : null), stateDir: stateDirOverride ?? Promise.resolve(stateDir),
@@ -156,6 +160,7 @@ function startPlugin(
     ...(targetExecutor ? { targetExecutor } : {}),
     relayHandler: relayOptions.relayHandler,
     remoteTargetClient: relayOptions.remoteTargetClient,
+    pluginVersion: relayOptions.pluginVersion,
     compatibility: relayOptions.compatibility,
     hostProbe: relayOptions.hostProbe,
     clientFactory: relayOptions.clientFactory,
@@ -1397,6 +1402,7 @@ describe("registered target configuration through the production RPC entrypoint"
   it("uses the actual settings RPCs without changing the local target file", async () => {
     const configured = configuredPlugin(configTarget());
     await configured.plugin.settle();
+    await vi.waitFor(() => expect(existsSync(relayStatusPath(configured.plugin.stateDir))).toBe(true));
     const before = filesIn(configured.plugin.stateDir);
     const initial = await configured.plugin.call("settings.cross-daemon.read");
     const written = await configured.plugin.call("settings.cross-daemon.write", {
@@ -1423,6 +1429,7 @@ describe("registered target configuration through the production RPC entrypoint"
     vi.resetModules();
     const { plugin } = configuredPlugin(configTarget());
     await plugin.settle();
+    await vi.waitFor(() => expect(existsSync(relayStatusPath(plugin.stateDir))).toBe(true));
     const before = filesIn(plugin.stateDir);
     for (const operation of ["settings.cross-daemon.read", "settings.cross-daemon.write", "settings.cross-daemon.reset"]) {
       await expect(plugin.call("cross-daemon.relay", relayRequest(operation, { values: { enabled: true, targets: [configTarget()] } }, true)))
@@ -1664,5 +1671,313 @@ describe("registered target configuration through the production RPC entrypoint"
     // Reloading the plugin starts with a fresh session cache and runs carrier.hello again.
     const second = startPlugin(ready({ enabled: true, remoteTargets: [{ peer: peerEntry.serverId, target: "example-target" }] }), [peerEntry], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, { clientFactory: factory });
     await vi.waitFor(() => expect(helloCount).toBe(2));
+  });
+});
+
+describe("R2-C S3 Paseo version-change alert and relay-status.json", () => {
+  const makeTestPeer = (serverId: string, name: string): Peer => {
+    const offer = Buffer.from(JSON.stringify({
+      v: 2,
+      serverId,
+      daemonPublicKeyB64: `pk_${serverId}`,
+      relay: { endpoint: "relay.test:443", useTls: false },
+    })).toString("base64url");
+    return { serverId, name, link: `https://app.paseo.sh/#offer=${offer}` };
+  };
+  const peerPass = makeTestPeer("srv_pass", "peer-pass");
+  const peerLegacy = makeTestPeer("srv_legacy", "peer-legacy");
+  const peerFail = makeTestPeer("srv_fail", "peer-fail");
+  const peerDown = makeTestPeer("srv_down", "peer-down");
+  const peerBlocked = makeTestPeer("srv_blocked", "peer-blocked");
+
+  function makeMultiPeerFactory(
+    peerBehaviors: Record<string, { version: string; mode: "pass" | "legacy" | "fail-nonce" | "unreachable" }>,
+    seenServerIds: string[] = [],
+  ): RelayCarrierClientFactory {
+    return {
+      create: (config) => {
+        const key = config.e2ee?.daemonPublicKeyB64 ?? "";
+        const serverId = key.startsWith("pk_") ? key.slice(3) : "unknown";
+        const behavior = peerBehaviors[serverId] ?? { version: "0.19.1", mode: "unreachable" as const };
+        return {
+          connect: async () => {
+            seenServerIds.push(serverId);
+            if (behavior.mode === "unreachable") throw new Error("ECONNREFUSED");
+          },
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId, version: behavior.version, features: { plugins: true } }),
+          invokePluginRpc: async (_pluginId, _method, input) => {
+            if (behavior.mode === "legacy") return handleRelayCarrierRequest(input, undefined);
+            return handleRelayCarrierRequest(input, (request) => {
+              const req = relayCarrierHelloRequestSchema.parse(request.payload);
+              return {
+                nonce: behavior.mode === "fail-nonce" ? "ffffffffffffffffffffffffffffffff" : req.nonce,
+                serverId,
+                protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                paseo: behavior.version,
+                operations: [RELAY_CARRIER_HELLO_OPERATION, "mcp.tools/list", "mcp.tools/call"],
+              };
+            });
+          },
+        };
+      },
+    };
+  }
+
+  it("writes owner-only relay-status.json on first record, detects unchanged vs changed versions, and excludes outbound-blocked peers", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const seenFirst: string[] = [];
+      const sharedStateDir = join(makeTempDir("cd-s3-status-"), "cross-daemon");
+      mkdirSync(sharedStateDir, { recursive: true });
+      writeFileSync(join(sharedStateDir, "peers.json"), JSON.stringify([peerPass, peerBlocked]));
+      const firstSettings = ready({
+        enabled: true,
+        peerAccess: { [peerBlocked.serverId]: { outbound: false } },
+      });
+      const firstFactory = makeMultiPeerFactory({
+        [peerPass.serverId]: { version: "0.19.1", mode: "pass" },
+        [peerBlocked.serverId]: { version: "0.19.1", mode: "pass" },
+      }, seenFirst);
+
+      startPlugin(firstSettings, [peerPass, peerBlocked], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.19.1",
+        pluginVersion: "0.11.0-relay.8",
+        hostProbe: () => ({}),
+        clientFactory: firstFactory,
+      });
+
+      await vi.waitFor(() => expect(readRelayStatus(sharedStateDir)).toBeDefined());
+      await vi.waitFor(() => expect(infoSpy.mock.calls.flat().join("\n")).toContain("cross-daemon: recording Paseo 0.19.1; relay self-test: 1 passed, 0 failed, 0 unreachable"));
+      expect(seenFirst).toEqual([peerPass.serverId]);
+      expect(statSync(relayStatusPath(sharedStateDir)).mode & 0o777).toBe(0o600);
+      expect(readRelayStatus(sharedStateDir)).toMatchObject({
+        previousPaseo: null,
+        local: { paseo: "0.19.1", plugin: "0.11.0-relay.8", probe: "ok" },
+        peers: {
+          [peerPass.serverId]: { name: peerPass.name, paseo: "0.19.1", result: "pass", protocol: { min: 1, max: 1 } },
+        },
+      });
+      expect(readRelayStatus(sharedStateDir)?.peers[peerBlocked.serverId]).toBeUndefined();
+
+      // Same version restart: updates local plugin/checkedAt without alert log, notification, or peer self-test.
+      infoSpy.mockClear();
+      const seenSame: string[] = [];
+      const sameNotify = vi.fn(async () => ({ status: "sent", notificationId: "n-same" }));
+      startPlugin(firstSettings, [peerPass], Promise.resolve(sharedStateDir), true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.19.1",
+        pluginVersion: CROSS_DAEMON_PLUGIN_VERSION,
+        hostProbe: () => ({}),
+        clientFactory: makeMultiPeerFactory({ [peerPass.serverId]: { version: "0.19.1", mode: "pass" } }, seenSame),
+        notifications: { send: sameNotify },
+      });
+      await vi.waitFor(() => expect(readRelayStatus(sharedStateDir)?.local.plugin).toBe(CROSS_DAEMON_PLUGIN_VERSION));
+      expect(seenSame).toEqual([]);
+      expect(sameNotify).not.toHaveBeenCalled();
+      expect(infoSpy.mock.calls.flat().join("\n")).not.toContain("recording Paseo");
+      expect(infoSpy.mock.calls.flat().join("\n")).not.toContain("Paseo changed from");
+
+      // Version changed 0.19.1 -> 0.20.2 with mixed peer results: pass, pass-legacy, fail, unreachable.
+      infoSpy.mockClear();
+      writeFileSync(join(sharedStateDir, "peers.json"), JSON.stringify([peerPass, peerLegacy, peerFail, peerDown]));
+      const changedNotify = vi.fn(async () => ({ status: "sent", notificationId: "n-changed" }));
+      const changedFactory = makeMultiPeerFactory({
+        [peerPass.serverId]: { version: "0.20.2", mode: "pass" },
+        [peerLegacy.serverId]: { version: "0.19.1", mode: "legacy" },
+        [peerFail.serverId]: { version: "0.20.2", mode: "fail-nonce" },
+        [peerDown.serverId]: { version: "0.19.1", mode: "unreachable" },
+      });
+      startPlugin(
+        on,
+        [peerPass, peerLegacy, peerFail, peerDown],
+        Promise.resolve(sharedStateDir),
+        true,
+        testDaemonKey,
+        undefined,
+        registerCrossDaemon,
+        {
+          daemonVersion: "0.20.2",
+          hostProbe: () => ({}),
+          clientFactory: changedFactory,
+          notifications: { send: changedNotify },
+        },
+      );
+
+      await vi.waitFor(() => expect(readRelayStatus(sharedStateDir)?.local.paseo).toBe("0.20.2"));
+      await vi.waitFor(() => expect(changedNotify).toHaveBeenCalledTimes(1));
+      expect(statSync(relayStatusPath(sharedStateDir)).mode & 0o777).toBe(0o600);
+      expect(infoSpy.mock.calls.flat().join("\n")).toContain(
+        "cross-daemon: Paseo changed from 0.19.1 to 0.20.2; relay self-test: 2 passed, 1 failed, 1 unreachable",
+      );
+      expect(changedNotify).toHaveBeenCalledWith({
+        title: "Paseo updated to 0.20.2",
+        body: "cross-daemon relay check: 2 passed, 1 failed, 1 unreachable. Details: paseo plugin logs cross-daemon",
+        key: "cross-daemon-paseo-version",
+      });
+      expect(readRelayStatus(sharedStateDir)).toMatchObject({
+        previousPaseo: "0.19.1",
+        local: { paseo: "0.20.2", plugin: CROSS_DAEMON_PLUGIN_VERSION, probe: "ok" },
+        peers: {
+          [peerPass.serverId]: { name: peerPass.name, paseo: "0.20.2", result: "pass", protocol: { min: 1, max: 1 } },
+          [peerLegacy.serverId]: { name: peerLegacy.name, paseo: "0.19.1", result: "pass-legacy", protocol: null },
+          [peerFail.serverId]: { name: peerFail.name, paseo: "0.20.2", result: "fail", protocol: { min: 1, max: 1 } },
+          [peerDown.serverId]: { name: peerDown.name, paseo: null, result: "unreachable", protocol: null },
+        },
+      });
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("handles notification sent, deduplicated, rate_limited, absent, sync throw, and async rejection without breaking startup", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const cases = [
+        { label: "sent", notifications: { send: async () => ({ status: "sent", notificationId: "id-1" }) }, expectedInfo: "notification sent" },
+        { label: "deduplicated", notifications: { send: async () => ({ status: "deduplicated" }) }, expectedInfo: "notification deduplicated" },
+        { label: "rate_limited", notifications: { send: async () => ({ status: "rate_limited" }) }, expectedInfo: "notification rate_limited" },
+        { label: "absent", notifications: undefined, expectedInfo: "notification unavailable" },
+        { label: "sync-throw", notifications: { send: () => { throw new Error("sync boom"); } }, expectedWarn: "sync boom" },
+        { label: "async-reject", notifications: { send: async () => { throw new Error("async boom"); } }, expectedWarn: "async boom" },
+      ] as const;
+
+      for (const c of cases) {
+        infoSpy.mockClear();
+        warnSpy.mockClear();
+        const dir = join(makeTempDir(`cd-s3-notif-${c.label}-`), "cross-daemon");
+        mkdirSync(dir, { recursive: true });
+        writeRelayStatus(dir, {
+          local: { paseo: "0.19.1", plugin: "0.11.0-relay.8", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
+          previousPaseo: null,
+          peers: {},
+        });
+        const plugin = startPlugin(off, [], Promise.resolve(dir), true, testDaemonKey, undefined, registerCrossDaemon, {
+          daemonVersion: "0.20.2",
+          hostProbe: () => ({}),
+          notifications: c.notifications,
+        });
+        await vi.waitFor(() => expect(readRelayStatus(dir)?.local.paseo).toBe("0.20.2"));
+        await vi.waitFor(() => {
+          const all = [...infoSpy.mock.calls.flat(), ...warnSpy.mock.calls.flat()].join("\n");
+          expect(all).toContain("Paseo version notification");
+        });
+        if ("expectedInfo" in c) {
+          expect(infoSpy.mock.calls.flat().join("\n")).toContain(c.expectedInfo);
+        } else {
+          expect(warnSpy.mock.calls.flat().join("\n")).toContain(c.expectedWarn);
+        }
+        await expect(plugin.call("cross-daemon.describe")).resolves.toMatchObject({ serverId: "srv_tower" });
+      }
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("records single-per-session unverified-version warning in relay-status.json for unverified-but-capable local and peer versions and updates on self-test RPCs", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const previousEcho = process.env.PASEO_CROSS_DAEMON_TEST_ECHO;
+    process.env.PASEO_CROSS_DAEMON_TEST_ECHO = "1";
+    try {
+      const offer = Buffer.from(JSON.stringify({ v: 2, serverId: "srv_unv", daemonPublicKeyB64: "key", relay: { endpoint: "relay.test:443", useTls: false } })).toString("base64url");
+      const unverifiedPeer: Peer = { serverId: "srv_unv", name: "peer-021", link: `https://app.paseo.sh/#offer=${offer}` };
+      const sharedDir = join(makeTempDir("cd-s3-d1-"), "cross-daemon");
+      mkdirSync(sharedDir, { recursive: true });
+      writeFileSync(join(sharedDir, "peers.json"), JSON.stringify([unverifiedPeer]));
+
+      const factory: RelayCarrierClientFactory = {
+        create: () => ({
+          connect: async () => {},
+          close: async () => {},
+          getLastServerInfoMessage: () => ({ serverId: unverifiedPeer.serverId, version: "0.21.0", features: { plugins: true } }),
+          invokePluginRpc: async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+            if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+              const req = relayCarrierHelloRequestSchema.parse(request.payload);
+              return {
+                nonce: req.nonce,
+                serverId: unverifiedPeer.serverId,
+                protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                paseo: "0.21.0",
+                operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+              };
+            }
+            return { ok: true };
+          }),
+        }),
+      };
+
+      const plugin = startPlugin(on, [unverifiedPeer], Promise.resolve(sharedDir), true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.21.0",
+        hostProbe: () => ({}),
+        clientFactory: factory,
+      });
+
+      await vi.waitFor(() => expect(readRelayStatus(sharedDir)?.peers[unverifiedPeer.serverId]?.result).toBe("pass"));
+      const recorded = readRelayStatus(sharedDir)!;
+      expect(recorded.local).toMatchObject({
+        paseo: "0.21.0",
+        probe: "ok",
+        warnUnverified: true,
+        warning: "cross-daemon: Paseo 0.21.0 on this daemon is not on the verified list (0.19.1, 0.20.2); self-test passed, continuing",
+      });
+      expect(recorded.peers[unverifiedPeer.serverId]).toMatchObject({
+        name: "peer-021",
+        paseo: "0.21.0",
+        result: "pass",
+        warnUnverified: true,
+        warning: "cross-daemon: Paseo 0.21.0 on peer peer-021 is not on the verified list (0.19.1, 0.20.2); self-test passed, continuing",
+      });
+
+      // Trigger another hello on a second peer via test-hello-trigger: updates relay-status.json while local warning logs only once per session.
+      const offer2 = Buffer.from(JSON.stringify({ v: 2, serverId: "srv_second", daemonPublicKeyB64: "key", relay: { endpoint: "relay.test:443", useTls: false } })).toString("base64url");
+      const secondPeer: Peer = { serverId: "srv_second", name: "peer-second", link: `https://app.paseo.sh/#offer=${offer2}` };
+      const secondFactoryPlugin = startPlugin(on, [], undefined, true, testDaemonKey, undefined, registerCrossDaemon, {
+        daemonVersion: "0.19.1",
+        hostProbe: () => ({}),
+        clientFactory: {
+          create: () => ({
+            connect: async () => {},
+            close: async () => {},
+            getLastServerInfoMessage: () => ({ serverId: secondPeer.serverId, version: "0.20.2", features: { plugins: true } }),
+            invokePluginRpc: async (_p, _m, input) => handleRelayCarrierRequest(input, (request) => {
+              if (request.operation === RELAY_CARRIER_HELLO_OPERATION) {
+                const req = relayCarrierHelloRequestSchema.parse(request.payload);
+                return {
+                  nonce: req.nonce,
+                  serverId: secondPeer.serverId,
+                  protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                  plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                  paseo: "0.20.2",
+                  operations: [RELAY_CARRIER_HELLO_OPERATION, "echo"],
+                };
+              }
+              return { echoed: request.payload };
+            }),
+          }),
+        },
+      });
+      await vi.waitFor(() => expect(readRelayStatus(secondFactoryPlugin.stateDir)).toBeDefined());
+      await secondFactoryPlugin.call("cross-daemon.test-hello-trigger", { peer: secondPeer });
+      expect(readRelayStatus(secondFactoryPlugin.stateDir)?.peers[secondPeer.serverId]).toMatchObject({
+        name: "peer-second",
+        paseo: "0.20.2",
+        result: "pass",
+      });
+
+      // Verify local warning was emitted once for the first session.
+      const localWarns = warnSpy.mock.calls.flat().filter((line) => String(line).includes("Paseo 0.21.0 on this daemon is not on the verified list"));
+      expect(localWarns).toHaveLength(1);
+      expect(statSync(relayStatusPath(sharedDir)).mode & 0o777).toBe(0o600);
+      void plugin;
+    } finally {
+      if (previousEcho === undefined) delete process.env.PASEO_CROSS_DAEMON_TEST_ECHO;
+      else process.env.PASEO_CROSS_DAEMON_TEST_ECHO = previousEcho;
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
