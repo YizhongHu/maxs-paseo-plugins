@@ -10,6 +10,14 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(beaconSettings);
   let currentSettings: BeaconSettingsValues = DEFAULT_BEACON_SETTINGS;
   let receivedUpdate = false;
+  let initialSettingsReady: Promise<void> = Promise.resolve();
+
+  const controller = new BeaconController({
+    getSettings: async () => {
+      await initialSettingsReady;
+      return currentSettings;
+    },
+  });
 
   const applySettings = (state: PluginSettingsState<typeof beaconSettings.schema>) => {
     if (state.status === "invalid") {
@@ -19,6 +27,7 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
     currentSettings = state.values;
+    controller.onSettingsChanged(state.values);
   };
 
   const stopSettings = settings.subscribe((state) => {
@@ -26,7 +35,7 @@ export default function contribute(server: PluginServerContext) {
     applySettings(state);
   });
 
-  const initialSettingsReady = settings
+  initialSettingsReady = settings
     .read()
     .then((state) => {
       if (!receivedUpdate) applySettings(state);
@@ -34,13 +43,6 @@ export default function contribute(server: PluginServerContext) {
     .catch((error: unknown) => {
       console.error("completion-beacon: failed to read initial settings", error);
     });
-
-  const controller = new BeaconController({
-    getSettings: async () => {
-      await initialSettingsReady;
-      return currentSettings;
-    },
-  });
 
   const unsubTurnBefore = server.addHook("agent.turn.before", (payload) =>
     controller.onTurnBefore(payload),

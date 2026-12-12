@@ -130,15 +130,6 @@ export class PairGuardTracker {
     });
   }
 
-  /** Resets consecutive count for all pairs targeting `parentKey` when the parent does non-beacon work. */
-  noteNonBeaconParentTurn(parentKey: string): void {
-    for (const state of this.pairs.values()) {
-      if (state.parentKey === parentKey) {
-        state.consecutiveBeacons = 0;
-      }
-    }
-  }
-
   dropAgent(agentId: string): void {
     for (const [mapKey, state] of this.pairs.entries()) {
       if (

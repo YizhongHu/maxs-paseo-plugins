@@ -2,6 +2,7 @@ import type { PluginHookContext, PluginHookPayload } from "@getpaseo/plugin/serv
 import {
   type BeaconSettingsValues,
   DEFAULT_BEACON_SETTINGS,
+  MAX_CONSUMED_NOTICES_PER_CHILD,
   PARENT_AGENT_ID_LABEL,
   PARENT_SERVER_ID_LABEL,
   PARENT_TIMELINE_DEDUPE_LIMIT,
@@ -10,9 +11,9 @@ import {
   buildBeaconMessageId,
   computeCoverageCutoffs,
   extractLastAssistantMessage,
+  findParentTimelineCoverage,
   formatBeaconBody,
   hasParentQueueCoverage,
-  hasParentTimelineCoverage,
   hasTrailingSendToParent,
   isTurnTriggeredByBeacon,
   selectChildTurnEntries,
@@ -30,6 +31,9 @@ export interface BeaconLogger {
 interface PendingSettle {
   timer: ReturnType<typeof setTimeout>;
   controller: AbortController;
+  detachAbortListener: () => void;
+  parentId: string | null;
+  isRemoteParent: boolean | null;
 }
 
 interface TurnStartRecord {
@@ -59,6 +63,7 @@ export class BeaconController {
   private readonly turnStarts = new Map<string, TurnStartRecord>();
   private readonly pendingSettles = new Map<string, PendingSettle>();
   private readonly agentGenerations = new Map<string, number>();
+  private readonly consumedNoticeCallIds = new Map<string, Set<string>>();
   private readonly pairGuards = new PairGuardTracker();
   private disposed = false;
 
@@ -74,19 +79,65 @@ export class BeaconController {
     return next;
   }
 
+  private recordConsumedNotice(childId: string, callId: string): void {
+    let set = this.consumedNoticeCallIds.get(childId);
+    if (!set) {
+      set = new Set<string>();
+      this.consumedNoticeCallIds.set(childId, set);
+    }
+    set.add(callId);
+    if (set.size > MAX_CONSUMED_NOTICES_PER_CHILD) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }
+
+  private cancelPendingEntry(childId: string, pending: PendingSettle): void {
+    clearTimeout(pending.timer);
+    pending.detachAbortListener();
+    pending.controller.abort();
+    if (this.pendingSettles.get(childId) === pending) {
+      this.pendingSettles.delete(childId);
+    }
+  }
+
   private cancelPending(agentId: string): void {
     const pending = this.pendingSettles.get(agentId);
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    pending.controller.abort();
-    this.pendingSettles.delete(agentId);
+    if (pending) this.cancelPendingEntry(agentId, pending);
+  }
+
+  private cancelPendingForLocalParent(parentId: string): void {
+    for (const [childId, pending] of [...this.pendingSettles.entries()]) {
+      if (pending.parentId === parentId && pending.isRemoteParent !== true) {
+        this.cancelPendingEntry(childId, pending);
+      }
+    }
+  }
+
+  private cancelAllPending(): void {
+    for (const [childId, pending] of [...this.pendingSettles.entries()]) {
+      this.cancelPendingEntry(childId, pending);
+    }
+  }
+
+  /** Cancels pending settle probes immediately when the plugin kill switch turns off. */
+  onSettingsChanged(settings: BeaconSettingsValues): void {
+    if (this.disposed) return;
+    if (!settings.enabled) {
+      this.cancelAllPending();
+    }
   }
 
   async onTurnBefore(payload: PluginHookPayload<"agent.turn.before">): Promise<void> {
     if (this.disposed) return;
     const agentId = payload.agent.id;
-    this.bumpGeneration(agentId);
     this.cancelPending(agentId);
+    if (!payload.agent.parentAgentId) {
+      this.agentGenerations.delete(agentId);
+      this.turnStarts.delete(agentId);
+      return;
+    }
+    this.bumpGeneration(agentId);
     this.turnStarts.set(agentId, {
       turnId: payload.turnId,
       startedAtMs: this.now(),
@@ -96,9 +147,11 @@ export class BeaconController {
   async onArchiveAfter(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
     if (this.disposed) return;
     const agentId = payload.agent.id;
-    this.bumpGeneration(agentId);
+    this.agentGenerations.delete(agentId);
     this.cancelPending(agentId);
+    this.cancelPendingForLocalParent(agentId);
     this.turnStarts.delete(agentId);
+    this.consumedNoticeCallIds.delete(agentId);
     this.pairGuards.dropAgent(agentId);
   }
 
@@ -108,7 +161,6 @@ export class BeaconController {
   ): Promise<void> {
     if (this.disposed) return;
     const childId = payload.agent.id;
-    const generation = this.bumpGeneration(childId);
     this.cancelPending(childId);
 
     const turnStart = this.turnStarts.get(childId);
@@ -120,9 +172,11 @@ export class BeaconController {
     this.turnStarts.delete(childId);
 
     if (!payload.agent.parentAgentId) {
+      this.agentGenerations.delete(childId);
       return;
     }
 
+    const generation = this.bumpGeneration(childId);
     const settings = await this.getSettings();
     if (this.disposed || this.agentGenerations.get(childId) !== generation) {
       return;
@@ -132,16 +186,18 @@ export class BeaconController {
     }
 
     const turnEndMs = this.now();
-    const controller = new AbortController();
-    const onContextAbort = () => controller.abort();
     if (context.signal.aborted) {
-      controller.abort();
       return;
     }
+    const controller = new AbortController();
+    const onContextAbort = () => controller.abort();
     context.signal.addEventListener("abort", onContextAbort, { once: true });
 
     const pending: PendingSettle = {
       controller,
+      detachAbortListener: () => context.signal.removeEventListener("abort", onContextAbort),
+      parentId: payload.agent.parentAgentId,
+      isRemoteParent: null,
       timer: setTimeout(() => {
         void this.runSettleProbe({
           childId,
@@ -149,11 +205,8 @@ export class BeaconController {
           outcome: payload.outcome,
           turnStartMs,
           turnEndMs,
-          settings,
           localPaseo: context.paseo,
           pending,
-          onContextAbort,
-          contextSignal: context.signal,
         });
       }, settings.settleDelayMs),
     };
@@ -166,19 +219,23 @@ export class BeaconController {
     outcome: PluginHookPayload<"agent.turn.after">["outcome"];
     turnStartMs: number | null;
     turnEndMs: number;
-    settings: BeaconSettingsValues;
     localPaseo: PluginPaseoApi;
     pending: PendingSettle;
-    onContextAbort: () => void;
-    contextSignal: AbortSignal;
   }): Promise<void> {
-    const { childId, pending, settings, localPaseo } = params;
+    const { childId, pending, localPaseo } = params;
     const remoteClients = new Map<string, PluginPaseoApi>();
 
     const isCancelled = () => this.disposed || pending.controller.signal.aborted;
 
     try {
       if (isCancelled()) return;
+
+      const settings = await this.getSettings();
+      if (isCancelled()) return;
+      if (!settings.enabled || !settings.notifyOnOutcomes.includes(params.outcome.kind)) {
+        this.logger.info(`completion-beacon: disabled or outcome filtered for ${childId}; skipped`);
+        return;
+      }
 
       const childHandle = localPaseo.agents.ref(childId);
       const childSnap = await childHandle.refresh();
@@ -208,6 +265,7 @@ export class BeaconController {
         this.logger.info(`completion-beacon: child ${childId} has no parent label; skipped`);
         return;
       }
+      pending.parentId = parentId;
 
       const childQueue = await childHandle.queue.list();
       if (isCancelled()) return;
@@ -232,13 +290,22 @@ export class BeaconController {
         }
       }
 
+      type HostListResult = Awaited<ReturnType<PluginPaseoApi["hosts"]["list"]>>;
+      let cachedHostDir: HostListResult | null = null;
+      const getHostDir = async (): Promise<HostListResult> => {
+        if (!cachedHostDir) {
+          cachedHostDir = await localPaseo.hosts.list();
+        }
+        return cachedHostDir;
+      };
+
       const parentServerId = child.labels[PARENT_SERVER_ID_LABEL] ?? null;
       let targetApi: PluginPaseoApi = localPaseo;
       let selfServerId: string | null = null;
       let isRemote = false;
 
       if (parentServerId) {
-        const hostDir = await localPaseo.hosts.list();
+        const hostDir = await getHostDir();
         if (isCancelled()) return;
         selfServerId = hostDir.self.serverId;
         if (parentServerId !== selfServerId) {
@@ -261,6 +328,7 @@ export class BeaconController {
           if (isCancelled()) return;
         }
       }
+      pending.isRemoteParent = isRemote;
 
       const parentHandle = targetApi.agents.ref(parentId);
       const parentSnap = await parentHandle.refresh();
@@ -285,6 +353,7 @@ export class BeaconController {
             selfServerId,
             localPaseo,
             remoteClients,
+            getHostDir,
           });
           if (!api || isCancelled()) return null;
           const snap = await api.agents.ref(agentId).refresh();
@@ -336,21 +405,16 @@ export class BeaconController {
         return;
       }
 
-      const [parentQueue, parentTimeline] = await Promise.all([
-        parentHandle.queue.list(),
-        parentHandle.timeline.refetch({
-          direction: "tail",
-          limit: PARENT_TIMELINE_DEDUPE_LIMIT,
-          projection: "projected",
-        }),
-      ]);
-      if (isCancelled()) return;
-
       const { notificationCutoffMs, messageCutoffMs } = computeCoverageCutoffs({
         turnEndMs: params.turnEndMs,
         effectiveTurnStartMs: selection.effectiveTurnStartMs,
         lastNonSendToolTimestampMs: sendCheck.lastNonSendToolTimestampMs,
       });
+
+      // Read parent.queue before parent.timeline: Paseo writes timeline first and removes queue second
+      // (`recordDelivered(...).then(() => store.remove(...))`), so sequential reads prevent both from missing.
+      const parentQueue = await parentHandle.queue.list();
+      if (isCancelled()) return;
 
       if (
         hasParentQueueCoverage(
@@ -364,15 +428,30 @@ export class BeaconController {
         return;
       }
 
-      if (
-        hasParentTimelineCoverage(
-          parentTimeline.entries,
-          childId,
-          params.turnId,
-          notificationCutoffMs,
-          messageCutoffMs,
-        )
-      ) {
+      const parentTimeline = await parentHandle.timeline.refetch({
+        direction: "tail",
+        limit: PARENT_TIMELINE_DEDUPE_LIMIT,
+        projection: "projected",
+      });
+      if (isCancelled()) return;
+
+      if (parentTimeline.agent?.archivedAt != null) {
+        this.logger.info(`completion-beacon: parent ${parentId} archived; skipped`);
+        return;
+      }
+
+      const timelineCoverage = findParentTimelineCoverage(
+        parentTimeline.entries,
+        childId,
+        params.turnId,
+        notificationCutoffMs,
+        messageCutoffMs,
+        this.consumedNoticeCallIds.get(childId),
+      );
+      if (timelineCoverage.covered) {
+        if (timelineCoverage.callId) {
+          this.recordConsumedNotice(childId, timelineCoverage.callId);
+        }
         this.logger.info(`completion-beacon: deduped ${childId} via parent timeline`);
         return;
       }
@@ -407,6 +486,16 @@ export class BeaconController {
       });
       const messageId = buildBeaconMessageId(childId, params.turnId, params.turnEndMs);
 
+      // Re-check parent archival immediately before send because Paseo defaults `unarchive: true`.
+      const freshParentSnap = await parentHandle.refresh();
+      if (isCancelled()) return;
+      if (!freshParentSnap || freshParentSnap.agent.archivedAt != null) {
+        this.logger.info(
+          `completion-beacon: parent ${parentId} archived or missing before send; skipped`,
+        );
+        return;
+      }
+
       await parentHandle.send(body, {
         sourceAgentId: childId,
         ...(isRemote && selfServerId ? { sourceAgentServerId: selfServerId } : {}),
@@ -420,7 +509,7 @@ export class BeaconController {
         this.logger.error(`completion-beacon: failed settle probe for ${childId}`, error);
       }
     } finally {
-      params.contextSignal.removeEventListener("abort", params.onContextAbort);
+      pending.detachAbortListener();
       if (this.pendingSettles.get(childId) === pending) {
         this.pendingSettles.delete(childId);
       }
@@ -435,15 +524,16 @@ export class BeaconController {
     selfServerId: string | null;
     localPaseo: PluginPaseoApi;
     remoteClients: Map<string, PluginPaseoApi>;
+    getHostDir: () => Promise<Awaited<ReturnType<PluginPaseoApi["hosts"]["list"]>>>;
   }): Promise<PluginPaseoApi | null> {
-    const { serverId, selfServerId, localPaseo, remoteClients } = params;
+    const { serverId, selfServerId, localPaseo, remoteClients, getHostDir } = params;
     if (!serverId || (selfServerId && serverId === selfServerId)) {
       return localPaseo;
     }
     const existing = remoteClients.get(serverId);
     if (existing) return existing;
     try {
-      const hostDir = await localPaseo.hosts.list();
+      const hostDir = await getHostDir();
       if (serverId === hostDir.self.serverId) {
         return localPaseo;
       }
@@ -461,13 +551,10 @@ export class BeaconController {
 
   dispose(): void {
     this.disposed = true;
-    for (const pending of this.pendingSettles.values()) {
-      clearTimeout(pending.timer);
-      pending.controller.abort();
-    }
-    this.pendingSettles.clear();
+    this.cancelAllPending();
     this.turnStarts.clear();
     this.agentGenerations.clear();
+    this.consumedNoticeCallIds.clear();
     this.pairGuards.clear();
   }
 }

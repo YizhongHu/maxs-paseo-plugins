@@ -35,6 +35,12 @@ Configured under host plugin settings (`completion-beacon`):
 | `maxResponseChars` | `4000` | Maximum characters of the child's last assistant message included in a beacon (`200`–`16000`). |
 | `remoteParentDelivery` | `true` | Route beacons to remote parents when `paseo.parent-server-id` points to a connected online host. |
 
+## Known limitations
+
+- **Settle-window vs. late daemon delivery**: Because server plugins cannot read Paseo's internal `finish-subscriptions` state, Completion Beacon waits `settleDelayMs` (default `2500` ms) before deduping. If daemon delivery or remote host reconnect retry takes longer than `settleDelayMs`, the beacon may send before the daemon notice lands and double-notify.
+- **Late-dispatched prior-turn notices**: Parent timeline entry timestamps reflect dispatch time rather than child turn-end time. Notice `callId`s that already deduped an earlier settled turn are tracked so they do not suppress later turns; however, if a child immediately starts Turn 2 before Turn 1's settle probe runs and finishes Turn 2 within `2000` ms of Turn 1's dispatched notice, Turn 1's notice can still match the lookback window.
+- **Provider `send_agent_prompt` detail shapes**: Trailing `send_agent_prompt` dedupe reads `input.agentId` from `detail.type === "unknown"`. If a provider omits `agentId` or uses a different detail shape, the call is conservatively treated as targeting the parent.
+
 ## Development
 
 ```bash

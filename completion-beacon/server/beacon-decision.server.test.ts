@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { MAX_OUTCOME_DETAIL_CHARS } from "../shared/beacon.shared";
 import {
   buildBeaconMessageId,
   computeCoverageCutoffs,
   extractLastAssistantMessage,
+  findParentTimelineCoverage,
   formatBeaconBody,
   hasNonBeaconParentActivitySince,
   hasParentQueueCoverage,
@@ -300,6 +302,45 @@ describe("coverage dedupe helpers", () => {
       ),
     ).toBe(true);
   });
+
+  it("ignores already-consumed daemon notice callIds on subsequent turns", () => {
+    const timeline: TimelineEntryLike[] = [
+      {
+        timestamp: "2026-12-12T17:05:00.250Z",
+        item: {
+          type: "tool_call",
+          callId: "paseo-agent-message:native-t1",
+          name: "agent_finished",
+          status: "completed",
+          error: null,
+          detail: {
+            type: "plain_text",
+            label: childId,
+            text: `Agent ${childId} finished.`,
+            icon: "bot",
+          },
+        },
+      },
+    ];
+    const first = findParentTimelineCoverage(
+      timeline,
+      childId,
+      "turn-1",
+      turnEndMs - 2000,
+      turnEndMs - 2000,
+    );
+    expect(first).toEqual({ covered: true, callId: "paseo-agent-message:native-t1" });
+
+    const second = findParentTimelineCoverage(
+      timeline,
+      childId,
+      "turn-2",
+      turnEndMs - 2000,
+      turnEndMs - 2000,
+      new Set([first.callId!]),
+    );
+    expect(second).toEqual({ covered: false });
+  });
 });
 
 describe("turn selection, extraction, and formatting", () => {
@@ -351,5 +392,26 @@ describe("turn selection, extraction, and formatting", () => {
     expect(body).toContain("<agent-response>");
     expect(buildBeaconMessageId("c1", "t1", 123)).toBe("completion-beacon:c1:t1");
     expect(buildBeaconMessageId("c1", null, 123)).toBe("completion-beacon:c1:123");
+
+    const huge = "x".repeat(MAX_OUTCOME_DETAIL_CHARS + 250);
+    const boundedFailed = formatBeaconBody({
+      childId: "c1",
+      childTitle: null,
+      outcome: { kind: "failed", error: { message: huge } },
+      turnId: "t2",
+      lastAssistantMessage: null,
+    });
+    expect(boundedFailed).toContain("... [truncated 250 chars]");
+    expect(boundedFailed.length).toBeLessThan(MAX_OUTCOME_DETAIL_CHARS + 200);
+
+    const boundedCanceled = formatBeaconBody({
+      childId: "c1",
+      childTitle: null,
+      outcome: { kind: "canceled", reason: huge },
+      turnId: "t3",
+      lastAssistantMessage: null,
+    });
+    expect(boundedCanceled).toContain("... [truncated 250 chars]");
+    expect(boundedCanceled.length).toBeLessThan(MAX_OUTCOME_DETAIL_CHARS + 200);
   });
 });

@@ -5,6 +5,7 @@ import {
   BEACON_MESSAGE_ID_PREFIX,
   BEACON_TAG,
   FINISH_NOTICE_GRACE_MS,
+  MAX_OUTCOME_DETAIL_CHARS,
   TURN_START_CLOCK_SKEW_MS,
 } from "../shared/beacon.shared";
 
@@ -258,14 +259,23 @@ function matchesNotificationChild(item: ToolCallTimelineItem, childId: string): 
   return pattern.test(item.detail.text);
 }
 
-/** Checks whether `parent.timeline` already received a daemon finish notice or child message. */
-export function hasParentTimelineCoverage(
+export interface TimelineCoverageResult {
+  covered: boolean;
+  callId?: string;
+}
+
+/**
+ * Checks whether `parent.timeline` already received a daemon finish notice or child message,
+ * ignoring `consumedNoticeCallIds` that already deduped an earlier settled turn.
+ */
+export function findParentTimelineCoverage(
   entries: readonly TimelineEntryLike[],
   childId: string,
   turnId: string | null,
   notificationCutoffMs: number,
   messageCutoffMs: number,
-): boolean {
+  consumedNoticeCallIds?: ReadonlySet<string>,
+): TimelineCoverageResult {
   const currentTurnBeaconCallId =
     turnId !== null ? `paseo-agent-message:${BEACON_MESSAGE_ID_PREFIX}${childId}:${turnId}` : null;
 
@@ -275,8 +285,12 @@ export function hasParentTimelineCoverage(
 
     if (item.callId.startsWith(`paseo-agent-message:${BEACON_MESSAGE_ID_PREFIX}`)) {
       if (currentTurnBeaconCallId !== null && item.callId === currentTurnBeaconCallId) {
-        return true;
+        return { covered: true };
       }
+      continue;
+    }
+
+    if (consumedNoticeCallIds?.has(item.callId)) {
       continue;
     }
 
@@ -285,24 +299,43 @@ export function hasParentTimelineCoverage(
 
     if (DAEMON_FINISH_TOOL_NAMES.has(item.name)) {
       if (matchesNotificationChild(item, childId) && entryMs >= notificationCutoffMs) {
-        return true;
+        return { covered: true, callId: item.callId };
       }
       continue;
     }
 
     if (item.name === "agent_message" && item.agentMessage?.sender.id === childId) {
       if (item.agentMessage.event === "message") {
-        if (entryMs >= messageCutoffMs) return true;
+        if (entryMs >= messageCutoffMs) return { covered: true, callId: item.callId };
       } else if (
         item.agentMessage.event !== "permission-required" &&
         entryMs >= notificationCutoffMs
       ) {
-        return true;
+        return { covered: true, callId: item.callId };
       }
     }
   }
 
-  return false;
+  return { covered: false };
+}
+
+/** Checks whether `parent.timeline` already received a daemon finish notice or child message. */
+export function hasParentTimelineCoverage(
+  entries: readonly TimelineEntryLike[],
+  childId: string,
+  turnId: string | null,
+  notificationCutoffMs: number,
+  messageCutoffMs: number,
+  consumedNoticeCallIds?: ReadonlySet<string>,
+): boolean {
+  return findParentTimelineCoverage(
+    entries,
+    childId,
+    turnId,
+    notificationCutoffMs,
+    messageCutoffMs,
+    consumedNoticeCallIds,
+  ).covered;
 }
 
 /**
@@ -323,6 +356,15 @@ export function hasNonBeaconParentActivitySince(
   return false;
 }
 
+function truncateWithNotice(
+  text: string,
+  maxChars: number,
+  formatSuffix: (omitted: number) => string,
+): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}${formatSuffix(text.length - maxChars)}`;
+}
+
 /** Extracts and truncates the last non-empty assistant message from the child's turn. */
 export function extractLastAssistantMessage(
   turnEntries: readonly TimelineEntryLike[],
@@ -333,9 +375,11 @@ export function extractLastAssistantMessage(
     if (item?.type !== "assistant_message") continue;
     const trimmed = item.text.trim();
     if (!trimmed) continue;
-    if (trimmed.length <= maxChars) return trimmed;
-    const omitted = trimmed.length - maxChars;
-    return `${trimmed.slice(0, maxChars)}\n[truncated ${omitted} chars; use get_agent_activity for the full response]`;
+    return truncateWithNotice(
+      trimmed,
+      maxChars,
+      (omitted) => `\n[truncated ${omitted} chars; use get_agent_activity for the full response]`,
+    );
   }
   return null;
 }
@@ -370,10 +414,20 @@ export function formatBeaconBody(params: {
   ];
 
   if (params.outcome.kind === "failed" && params.outcome.error.message) {
+    const boundedError = truncateWithNotice(
+      params.outcome.error.message,
+      MAX_OUTCOME_DETAIL_CHARS,
+      (omitted) => `... [truncated ${omitted} chars]`,
+    );
     const codePart = params.outcome.error.code ? ` (${params.outcome.error.code})` : "";
-    sections.push(`Error: ${params.outcome.error.message}${codePart}`);
+    sections.push(`Error: ${boundedError}${codePart}`);
   } else if (params.outcome.kind === "canceled" && params.outcome.reason) {
-    sections.push(`Reason: ${params.outcome.reason}`);
+    const boundedReason = truncateWithNotice(
+      params.outcome.reason,
+      MAX_OUTCOME_DETAIL_CHARS,
+      (omitted) => `... [truncated ${omitted} chars]`,
+    );
+    sections.push(`Reason: ${boundedReason}`);
   }
 
   if (params.turnId) {

@@ -9,6 +9,8 @@ export const DEFAULT_CONSECUTIVE_BEACON_CAP = 3;
 export const FINISH_NOTICE_GRACE_MS = 2000;
 export const TURN_START_CLOCK_SKEW_MS = 500;
 export const PARENT_TIMELINE_DEDUPE_LIMIT = 30;
+export const MAX_OUTCOME_DETAIL_CHARS = 1000;
+export const MAX_CONSUMED_NOTICES_PER_CHILD = 32;
 
 export const beaconSettingsSchema = z.object({
   enabled: z.boolean().default(true),
