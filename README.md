@@ -6,6 +6,7 @@ own `package.json`, tests and README.
 | Plugin | What it does |
 | --- | --- |
 | [beam](beam/) | Mirrors a workspace's working tree onto your main checkout, so a running dev environment shows its changes. |
+| [completion-beacon](completion-beacon/) | Notifies a parent agent when a child turn settles without a daemon finish notice or explicit report. |
 | [crew-flows](crew-flows/) | Shows each repo's crew-flows workflow, its agent roles, and the teams running now. |
 | [cross-daemon](cross-daemon/) | Lets agents on different Paseo daemons list and message each other, without interrupting a working agent. |
 | [fold-crew-updates](fold-crew-updates/) | Folds every message you did not write, such as agent notifications and cross-daemon messages, into one closed row in an agent chat. |

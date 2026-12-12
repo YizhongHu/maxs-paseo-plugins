@@ -1,0 +1,8 @@
+{
+  "id": "completion-beacon",
+  "name": "Completion Beacon",
+  "description": "Notifies a parent agent when a child turn settles without a daemon finish notice or explicit report.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
