@@ -1,5 +1,6 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { BeaconController } from "./server/beacon-controller.server";
+import { createJsonFinishSubscriptionObserver } from "./server/subscription-store.server";
 import {
   beaconSettings,
   type BeaconSettingsValues,
@@ -12,11 +13,13 @@ export default function contribute(server: PluginServerContext) {
   let receivedUpdate = false;
   let initialSettingsReady: Promise<void> = Promise.resolve();
 
+  const subscriptionObserver = createJsonFinishSubscriptionObserver();
   const controller = new BeaconController({
     getSettings: async () => {
       await initialSettingsReady;
       return currentSettings;
     },
+    subscriptionObserver,
   });
 
   const applySettings = (state: PluginSettingsState<typeof beaconSettings.schema>) => {
@@ -44,8 +47,10 @@ export default function contribute(server: PluginServerContext) {
       console.error("completion-beacon: failed to read initial settings", error);
     });
 
-  const unsubTurnBefore = server.addHook("agent.turn.before", (payload) =>
-    controller.onTurnBefore(payload),
+  void controller.seedSubscriptions();
+
+  const unsubTurnBefore = server.addHook("agent.turn.before", (payload, context) =>
+    controller.onTurnBefore(payload, context),
   );
   const unsubTurnAfter = server.addHook("agent.turn.after", (payload, context) =>
     controller.onTurnAfter(payload, context),

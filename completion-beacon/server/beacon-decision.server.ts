@@ -4,6 +4,7 @@ import type { QueuedMessageSender } from "@getpaseo/protocol/messages";
 import {
   BEACON_MESSAGE_ID_PREFIX,
   BEACON_TAG,
+  type BeaconSettingsValues,
   FINISH_NOTICE_GRACE_MS,
   MAX_OUTCOME_DETAIL_CHARS,
   TURN_START_CLOCK_SKEW_MS,
@@ -219,13 +220,55 @@ export function computeCoverageCutoffs(params: {
   return { notificationCutoffMs, messageCutoffMs };
 }
 
+export type QueueCoverageKind = "daemon_notification" | "agent_message";
+
+export interface QueueCoverageResult {
+  covered: boolean;
+  kind?: QueueCoverageKind;
+}
+
+export type SubscriptionGateDecision =
+  | { allowed: true; observeOnly: false; reason: "label-on" | "latched" }
+  | { allowed: true; observeOnly: true; reason: "remote-observe-only" }
+  | { allowed: false; reason: "label-off" | "label-only-unopted" | "not-subscribed" };
+
+/**
+ * Evaluates the fail-closed subscription gate and label precedence.
+ * Explicit `"off"` suppresses; `"on"` opts in; otherwise `"subscribed"` mode
+ * requires a latched `(parentId, childId)` subscription (or remote `observeOnly`).
+ */
+export function evaluateSubscriptionGate(params: {
+  subscriptionGate: BeaconSettingsValues["subscriptionGate"];
+  labelValue: string | undefined;
+  isLatched: boolean;
+  isRemoteParent: boolean;
+  remoteParentDelivery: boolean;
+}): SubscriptionGateDecision {
+  if (params.labelValue === "off") {
+    return { allowed: false, reason: "label-off" };
+  }
+  if (params.labelValue === "on") {
+    return { allowed: true, observeOnly: false, reason: "label-on" };
+  }
+  if (params.subscriptionGate === "label-only") {
+    return { allowed: false, reason: "label-only-unopted" };
+  }
+  if (params.isLatched) {
+    return { allowed: true, observeOnly: false, reason: "latched" };
+  }
+  if (params.isRemoteParent && params.remoteParentDelivery) {
+    return { allowed: true, observeOnly: true, reason: "remote-observe-only" };
+  }
+  return { allowed: false, reason: "not-subscribed" };
+}
+
 /** Checks whether `parent.queue` already holds an undelivered notice or message from `childId`. */
-export function hasParentQueueCoverage(
+export function findParentQueueCoverage(
   items: readonly QueueItemLike[],
   childId: string,
   notificationCutoffMs: number,
   messageCutoffMs: number,
-): boolean {
+): QueueCoverageResult {
   for (const item of items) {
     if (item.id.startsWith(BEACON_MESSAGE_ID_PREFIX)) continue;
     const enqueuedMs = parseTimestampMs(item.enqueuedAt);
@@ -233,16 +276,28 @@ export function hasParentQueueCoverage(
 
     if (item.sender.kind === "agent_notification" && item.sender.agentId === childId) {
       if (item.sender.event !== "permission-required" && enqueuedMs >= notificationCutoffMs) {
-        return true;
+        return { covered: true, kind: "daemon_notification" };
       }
       continue;
     }
 
     if (item.sender.kind === "agent_message" && item.sender.agentId === childId) {
-      if (enqueuedMs >= messageCutoffMs) return true;
+      if (enqueuedMs >= messageCutoffMs) {
+        return { covered: true, kind: "agent_message" };
+      }
     }
   }
-  return false;
+  return { covered: false };
+}
+
+/** Checks whether `parent.queue` already holds an undelivered notice or message from `childId`. */
+export function hasParentQueueCoverage(
+  items: readonly QueueItemLike[],
+  childId: string,
+  notificationCutoffMs: number,
+  messageCutoffMs: number,
+): boolean {
+  return findParentQueueCoverage(items, childId, notificationCutoffMs, messageCutoffMs).covered;
 }
 
 function escapeRegExp(value: string): string {
@@ -259,9 +314,12 @@ function matchesNotificationChild(item: ToolCallTimelineItem, childId: string): 
   return pattern.test(item.detail.text);
 }
 
+export type TimelineCoverageKind = "daemon_notification" | "agent_message" | "self_beacon";
+
 export interface TimelineCoverageResult {
   covered: boolean;
   callId?: string;
+  kind?: TimelineCoverageKind;
 }
 
 /**
@@ -285,7 +343,7 @@ export function findParentTimelineCoverage(
 
     if (item.callId.startsWith(`paseo-agent-message:${BEACON_MESSAGE_ID_PREFIX}`)) {
       if (currentTurnBeaconCallId !== null && item.callId === currentTurnBeaconCallId) {
-        return { covered: true };
+        return { covered: true, kind: "self_beacon" };
       }
       continue;
     }
@@ -299,19 +357,21 @@ export function findParentTimelineCoverage(
 
     if (DAEMON_FINISH_TOOL_NAMES.has(item.name)) {
       if (matchesNotificationChild(item, childId) && entryMs >= notificationCutoffMs) {
-        return { covered: true, callId: item.callId };
+        return { covered: true, callId: item.callId, kind: "daemon_notification" };
       }
       continue;
     }
 
     if (item.name === "agent_message" && item.agentMessage?.sender.id === childId) {
       if (item.agentMessage.event === "message") {
-        if (entryMs >= messageCutoffMs) return { covered: true, callId: item.callId };
+        if (entryMs >= messageCutoffMs) {
+          return { covered: true, callId: item.callId, kind: "agent_message" };
+        }
       } else if (
         item.agentMessage.event !== "permission-required" &&
         entryMs >= notificationCutoffMs
       ) {
-        return { covered: true, callId: item.callId };
+        return { covered: true, callId: item.callId, kind: "daemon_notification" };
       }
     }
   }

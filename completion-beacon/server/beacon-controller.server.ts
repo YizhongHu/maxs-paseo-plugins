@@ -6,19 +6,22 @@ import {
   PARENT_AGENT_ID_LABEL,
   PARENT_SERVER_ID_LABEL,
   PARENT_TIMELINE_DEDUPE_LIMIT,
+  SUBSCRIBED_PARENT_METADATA_KEY,
 } from "../shared/beacon.shared";
 import {
   buildBeaconMessageId,
   computeCoverageCutoffs,
+  evaluateSubscriptionGate,
   extractLastAssistantMessage,
+  findParentQueueCoverage,
   findParentTimelineCoverage,
   formatBeaconBody,
-  hasParentQueueCoverage,
   hasTrailingSendToParent,
   isTurnTriggeredByBeacon,
   selectChildTurnEntries,
 } from "./beacon-decision.server";
 import { type AncestorNode, checkAncestorChain, PairGuardTracker } from "./beacon-guards.server";
+import type { SubscriptionObserver } from "./subscription-store.server";
 
 export type PluginPaseoApi = PluginHookContext["paseo"];
 
@@ -43,6 +46,7 @@ interface TurnStartRecord {
 
 export interface BeaconControllerOptions {
   getSettings?: () => Promise<BeaconSettingsValues> | BeaconSettingsValues;
+  subscriptionObserver?: SubscriptionObserver;
   logger?: BeaconLogger;
   now?: () => number;
 }
@@ -53,24 +57,147 @@ const DEFAULT_LOGGER: BeaconLogger = {
   error: (message, error) => console.error(message, error),
 };
 
+const EMPTY_SUBSCRIPTION_OBSERVER: SubscriptionObserver = {
+  readLocalSubscriptions: async () => [],
+};
+
 /**
  * Owns lifecycle hook state, settle-window timers, dedupe probes, and parent beacon delivery.
  */
 export class BeaconController {
   private readonly getSettings: () => Promise<BeaconSettingsValues> | BeaconSettingsValues;
+  private readonly subscriptionObserver: SubscriptionObserver;
   private readonly logger: BeaconLogger;
   private readonly now: () => number;
   private readonly turnStarts = new Map<string, TurnStartRecord>();
   private readonly pendingSettles = new Map<string, PendingSettle>();
   private readonly agentGenerations = new Map<string, number>();
   private readonly consumedNoticeCallIds = new Map<string, Set<string>>();
+  private readonly subscribedParents = new Map<string, Set<string>>();
+  private readonly persistedMetadataParents = new Map<string, string>();
   private readonly pairGuards = new PairGuardTracker();
   private disposed = false;
 
   constructor(options: BeaconControllerOptions = {}) {
     this.getSettings = options.getSettings ?? (() => DEFAULT_BEACON_SETTINGS);
+    this.subscriptionObserver = options.subscriptionObserver ?? EMPTY_SUBSCRIPTION_OBSERVER;
     this.logger = options.logger ?? DEFAULT_LOGGER;
     this.now = options.now ?? Date.now;
+  }
+
+  /** Seeds in-memory subscription latches from currently active local watches on disk. */
+  async seedSubscriptions(): Promise<void> {
+    if (this.disposed) return;
+    try {
+      const settings = await this.getSettings();
+      if (this.disposed || settings.subscriptionGate !== "subscribed") return;
+      const records = await this.subscriptionObserver.readLocalSubscriptions();
+      if (this.disposed) return;
+      for (const record of records) {
+        this.addSubscribedParent(record.childAgentId, record.callerAgentId);
+      }
+    } catch (error: unknown) {
+      if (!this.disposed) {
+        this.logger.warn(
+          `completion-beacon: failed to seed subscriptions (${
+            error instanceof Error ? error.message : String(error)
+          })`,
+        );
+      }
+    }
+  }
+
+  private addSubscribedParent(childId: string, parentId: string): void {
+    let parents = this.subscribedParents.get(childId);
+    if (!parents) {
+      parents = new Set<string>();
+      this.subscribedParents.set(childId, parents);
+    }
+    parents.add(parentId);
+  }
+
+  private isLatchedForParent(
+    childId: string,
+    parentId: string,
+    metadata?: Readonly<Record<string, unknown>> | null,
+  ): boolean {
+    if (this.subscribedParents.get(childId)?.has(parentId)) {
+      return true;
+    }
+    if (metadata?.[SUBSCRIBED_PARENT_METADATA_KEY] === parentId) {
+      this.addSubscribedParent(childId, parentId);
+      this.persistedMetadataParents.set(childId, parentId);
+      return true;
+    }
+    return false;
+  }
+
+  private persistMetadataLatch(
+    childId: string,
+    parentId: string,
+    localPaseo: PluginPaseoApi | undefined,
+    existingMetadata?: Readonly<Record<string, unknown>> | null,
+  ): void {
+    if (!localPaseo || this.disposed) return;
+    if (existingMetadata?.[SUBSCRIBED_PARENT_METADATA_KEY] === parentId) {
+      this.persistedMetadataParents.set(childId, parentId);
+      return;
+    }
+    if (this.persistedMetadataParents.get(childId) === parentId) {
+      return;
+    }
+    this.persistedMetadataParents.set(childId, parentId);
+    void localPaseo.agents
+      .ref(childId)
+      .setMetadata({ [SUBSCRIBED_PARENT_METADATA_KEY]: parentId })
+      .catch((error: unknown) => {
+        if (this.persistedMetadataParents.get(childId) === parentId) {
+          this.persistedMetadataParents.delete(childId);
+        }
+        if (!this.disposed) {
+          this.logger.warn(
+            `completion-beacon: failed to persist subscription metadata for ${childId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      });
+  }
+
+  private latchSubscription(
+    childId: string,
+    parentId: string,
+    localPaseo?: PluginPaseoApi,
+    existingMetadata?: Readonly<Record<string, unknown>> | null,
+  ): void {
+    this.addSubscribedParent(childId, parentId);
+    this.persistMetadataLatch(childId, parentId, localPaseo, existingMetadata);
+  }
+
+  private async observeLocalSubscription(
+    childId: string,
+    parentId: string,
+    localPaseo: PluginPaseoApi | undefined,
+    settings: BeaconSettingsValues,
+    existingMetadata?: Readonly<Record<string, unknown>> | null,
+  ): Promise<boolean> {
+    if (settings.subscriptionGate !== "subscribed") {
+      return false;
+    }
+    if (this.isLatchedForParent(childId, parentId, existingMetadata)) {
+      this.persistMetadataLatch(childId, parentId, localPaseo, existingMetadata);
+      return true;
+    }
+    const records = await this.subscriptionObserver.readLocalSubscriptions();
+    if (this.disposed) return false;
+    const matched = records.some(
+      (record) => record.callerAgentId === parentId && record.childAgentId === childId,
+    );
+    if (!matched) {
+      return false;
+    }
+    this.latchSubscription(childId, parentId, localPaseo, existingMetadata);
+    return true;
   }
 
   private bumpGeneration(agentId: string): number {
@@ -128,11 +255,15 @@ export class BeaconController {
     }
   }
 
-  async onTurnBefore(payload: PluginHookPayload<"agent.turn.before">): Promise<void> {
+  async onTurnBefore(
+    payload: PluginHookPayload<"agent.turn.before">,
+    context?: PluginHookContext,
+  ): Promise<void> {
     if (this.disposed) return;
     const agentId = payload.agent.id;
     this.cancelPending(agentId);
-    if (!payload.agent.parentAgentId) {
+    const parentId = payload.agent.parentAgentId;
+    if (!parentId) {
       this.agentGenerations.delete(agentId);
       this.turnStarts.delete(agentId);
       return;
@@ -142,6 +273,22 @@ export class BeaconController {
       turnId: payload.turnId,
       startedAtMs: this.now(),
     });
+
+    if (!this.isLatchedForParent(agentId, parentId, payload.agent.metadata)) {
+      const settings = await this.getSettings();
+      if (this.disposed || !this.agentGenerations.has(agentId)) {
+        return;
+      }
+      await this.observeLocalSubscription(
+        agentId,
+        parentId,
+        context?.paseo,
+        settings,
+        payload.agent.metadata,
+      );
+    } else {
+      this.persistMetadataLatch(agentId, parentId, context?.paseo, payload.agent.metadata);
+    }
   }
 
   async onArchiveAfter(payload: PluginHookPayload<"agent.archive.after">): Promise<void> {
@@ -152,6 +299,8 @@ export class BeaconController {
     this.cancelPendingForLocalParent(agentId);
     this.turnStarts.delete(agentId);
     this.consumedNoticeCallIds.delete(agentId);
+    this.subscribedParents.delete(agentId);
+    this.persistedMetadataParents.delete(agentId);
     this.pairGuards.dropAgent(agentId);
   }
 
@@ -171,24 +320,93 @@ export class BeaconController {
         : null;
     this.turnStarts.delete(childId);
 
-    if (!payload.agent.parentAgentId) {
+    const parentId = payload.agent.parentAgentId;
+    if (!parentId) {
       this.agentGenerations.delete(childId);
       return;
     }
 
     const generation = this.bumpGeneration(childId);
+    const isStale = () =>
+      this.disposed || this.agentGenerations.get(childId) !== generation || context.signal.aborted;
+
     const settings = await this.getSettings();
-    if (this.disposed || this.agentGenerations.get(childId) !== generation) {
-      return;
-    }
+    if (isStale()) return;
     if (!settings.enabled || !settings.notifyOnOutcomes.includes(payload.outcome.kind)) {
       return;
     }
 
     const turnEndMs = this.now();
-    if (context.signal.aborted) {
-      return;
+    let latched =
+      settings.subscriptionGate === "subscribed" &&
+      (await this.observeLocalSubscription(
+        childId,
+        parentId,
+        context.paseo,
+        settings,
+        payload.agent.metadata,
+      ));
+    if (isStale()) return;
+
+    let observeOnly = false;
+    if (!latched) {
+      const childSnap = await context.paseo.agents.ref(childId).refresh();
+      if (isStale()) return;
+      if (!childSnap || childSnap.agent.archivedAt != null) {
+        return;
+      }
+
+      const child = childSnap.agent;
+      const snapParentId = child.labels[PARENT_AGENT_ID_LABEL];
+      if (!snapParentId) {
+        return;
+      }
+      const labelValue = child.labels[settings.optOutLabelKey];
+      latched =
+        settings.subscriptionGate === "subscribed" &&
+        this.isLatchedForParent(childId, snapParentId, child.metadata);
+      if (latched) {
+        this.persistMetadataLatch(childId, snapParentId, context.paseo, child.metadata);
+      }
+
+      let isRemoteParent = false;
+      if (
+        !latched &&
+        labelValue !== "on" &&
+        labelValue !== "off" &&
+        settings.subscriptionGate === "subscribed" &&
+        settings.remoteParentDelivery
+      ) {
+        const parentServerId = child.labels[PARENT_SERVER_ID_LABEL] ?? null;
+        if (parentServerId) {
+          const hostDir = await context.paseo.hosts.list();
+          if (isStale()) return;
+          isRemoteParent = parentServerId !== hostDir.self.serverId;
+        }
+      }
+
+      const gate = evaluateSubscriptionGate({
+        subscriptionGate: settings.subscriptionGate,
+        labelValue,
+        isLatched: latched,
+        isRemoteParent,
+        remoteParentDelivery: settings.remoteParentDelivery,
+      });
+      if (!gate.allowed) {
+        this.logger.info(
+          `completion-beacon: child ${childId} ${
+            gate.reason === "label-off"
+              ? "opted out via label"
+              : gate.reason === "label-only-unopted"
+                ? "has no opt-in label"
+                : "not subscribed"
+          }; skipped`,
+        );
+        return;
+      }
+      observeOnly = gate.observeOnly;
     }
+
     const controller = new AbortController();
     const onContextAbort = () => controller.abort();
     context.signal.addEventListener("abort", onContextAbort, { once: true });
@@ -196,7 +414,7 @@ export class BeaconController {
     const pending: PendingSettle = {
       controller,
       detachAbortListener: () => context.signal.removeEventListener("abort", onContextAbort),
-      parentId: payload.agent.parentAgentId,
+      parentId,
       isRemoteParent: null,
       timer: setTimeout(() => {
         void this.runSettleProbe({
@@ -205,6 +423,7 @@ export class BeaconController {
           outcome: payload.outcome,
           turnStartMs,
           turnEndMs,
+          observeOnly,
           localPaseo: context.paseo,
           pending,
         });
@@ -219,6 +438,7 @@ export class BeaconController {
     outcome: PluginHookPayload<"agent.turn.after">["outcome"];
     turnStartMs: number | null;
     turnEndMs: number;
+    observeOnly: boolean;
     localPaseo: PluginPaseoApi;
     pending: PendingSettle;
   }): Promise<void> {
@@ -255,7 +475,8 @@ export class BeaconController {
         this.logger.info(`completion-beacon: child ${childId} active (${child.status}); skipped`);
         return;
       }
-      if (child.labels[settings.optOutLabelKey] === "off") {
+      const labelValue = child.labels[settings.optOutLabelKey];
+      if (labelValue === "off") {
         this.logger.info(`completion-beacon: child ${childId} opted out via label; skipped`);
         return;
       }
@@ -266,6 +487,25 @@ export class BeaconController {
         return;
       }
       pending.parentId = parentId;
+
+      const latched =
+        settings.subscriptionGate === "subscribed" &&
+        this.isLatchedForParent(childId, parentId, child.metadata);
+      if (latched) {
+        this.persistMetadataLatch(childId, parentId, localPaseo, child.metadata);
+      }
+
+      const preliminaryGate = evaluateSubscriptionGate({
+        subscriptionGate: settings.subscriptionGate,
+        labelValue,
+        isLatched: latched,
+        isRemoteParent: params.observeOnly,
+        remoteParentDelivery: settings.remoteParentDelivery,
+      });
+      if (!preliminaryGate.allowed) {
+        this.logger.info(`completion-beacon: child ${childId} not subscribed; skipped`);
+        return;
+      }
 
       const childQueue = await childHandle.queue.list();
       if (isCancelled()) return;
@@ -329,6 +569,19 @@ export class BeaconController {
         }
       }
       pending.isRemoteParent = isRemote;
+
+      const finalGate = evaluateSubscriptionGate({
+        subscriptionGate: settings.subscriptionGate,
+        labelValue,
+        isLatched: latched,
+        isRemoteParent: isRemote,
+        remoteParentDelivery: settings.remoteParentDelivery,
+      });
+      if (!finalGate.allowed) {
+        this.logger.info(`completion-beacon: child ${childId} not subscribed; skipped`);
+        return;
+      }
+      const observeOnly = finalGate.observeOnly;
 
       const parentHandle = targetApi.agents.ref(parentId);
       const parentSnap = await parentHandle.refresh();
@@ -416,14 +669,19 @@ export class BeaconController {
       const parentQueue = await parentHandle.queue.list();
       if (isCancelled()) return;
 
-      if (
-        hasParentQueueCoverage(
-          parentQueue.items,
-          childId,
-          notificationCutoffMs,
-          messageCutoffMs,
-        )
-      ) {
+      const queueCoverage = findParentQueueCoverage(
+        parentQueue.items,
+        childId,
+        notificationCutoffMs,
+        messageCutoffMs,
+      );
+      if (queueCoverage.covered) {
+        if (
+          queueCoverage.kind === "daemon_notification" &&
+          settings.subscriptionGate === "subscribed"
+        ) {
+          this.latchSubscription(childId, parentId, localPaseo, child.metadata);
+        }
         this.logger.info(`completion-beacon: deduped ${childId} via parent queue`);
         return;
       }
@@ -452,7 +710,18 @@ export class BeaconController {
         if (timelineCoverage.callId) {
           this.recordConsumedNotice(childId, timelineCoverage.callId);
         }
+        if (
+          timelineCoverage.kind === "daemon_notification" &&
+          settings.subscriptionGate === "subscribed"
+        ) {
+          this.latchSubscription(childId, parentId, localPaseo, child.metadata);
+        }
         this.logger.info(`completion-beacon: deduped ${childId} via parent timeline`);
+        return;
+      }
+
+      if (observeOnly) {
+        this.logger.info(`completion-beacon: observe-only probe finished for ${childId}; skipped`);
         return;
       }
 
@@ -555,6 +824,8 @@ export class BeaconController {
     this.turnStarts.clear();
     this.agentGenerations.clear();
     this.consumedNoticeCallIds.clear();
+    this.subscribedParents.clear();
+    this.persistedMetadataParents.clear();
     this.pairGuards.clear();
   }
 }

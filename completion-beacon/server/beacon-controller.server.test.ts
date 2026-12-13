@@ -1,22 +1,31 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   PluginHookContext,
-  PluginHookEvents,
   PluginHookPayload,
   PluginServerContext,
   PluginSettingsState,
 } from "@getpaseo/plugin/server";
-import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import type { AgentTimelineItem, JsonValue } from "@getpaseo/protocol/agent-types";
 import type { QueuedAgentMessagePayload } from "@getpaseo/protocol/messages";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server";
 import {
   type BeaconSettingsValues,
   DEFAULT_BEACON_SETTINGS,
+  FINISH_SUBSCRIPTIONS_FILENAME,
   PARENT_AGENT_ID_LABEL,
   PARENT_SERVER_ID_LABEL,
+  SUBSCRIBED_PARENT_METADATA_KEY,
 } from "../shared/beacon.shared";
 import { BeaconController, type PluginPaseoApi } from "./beacon-controller.server";
 import type { TimelineEntryLike } from "./beacon-decision.server";
+import {
+  createJsonFinishSubscriptionObserver,
+  type LocalFinishSubscription,
+  type SubscriptionObserver,
+} from "./subscription-store.server";
 
 interface FakeAgentRecord {
   id: string;
@@ -24,6 +33,7 @@ interface FakeAgentRecord {
   status: "idle" | "running" | "initializing" | "error" | "closed";
   archivedAt: string | null;
   labels: Record<string, string>;
+  metadata: Record<string, JsonValue>;
   activeTurn: { turnId: string; startedAt: string | null } | null;
   backgroundWork?: { count: number; runningCount?: number };
   backgroundWorkItems: Array<{ id: string; kind: string; description: string | null; startedAt: string }>;
@@ -36,6 +46,7 @@ interface FakeAgentRecord {
   }>;
   timelineEntries: TimelineEntryLike[];
   sentMessages: Array<{ text: string; options: Record<string, unknown> }>;
+  setMetadataCalls: Array<Record<string, JsonValue>>;
   throwOnBackgroundWork?: boolean;
   refreshCount: number;
   queueListCount: number;
@@ -52,12 +63,14 @@ function makeFakeAgent(id: string, overrides: Partial<FakeAgentRecord> = {}): Fa
     status: "idle",
     archivedAt: null,
     labels: {},
+    metadata: {},
     activeTurn: null,
     backgroundWorkItems: [],
     lastUserMessageAt: null,
     queueItems: [],
     timelineEntries: [],
     sentMessages: [],
+    setMetadataCalls: [],
     refreshCount: 0,
     queueListCount: 0,
     timelineRefetchCount: 0,
@@ -68,6 +81,7 @@ function makeFakeAgent(id: string, overrides: Partial<FakeAgentRecord> = {}): Fa
 class FakeHost {
   readonly serverId: string;
   readonly agents = new Map<string, FakeAgentRecord>();
+  readonly subscriptions: LocalFinishSubscription[] = [];
   readonly remoteHosts = new Map<
     string,
     { host: FakeHost; status: "online" | "offline"; enabled: boolean; disposedCount: number }
@@ -81,6 +95,31 @@ class FakeHost {
   addAgent(agent: FakeAgentRecord): FakeAgentRecord {
     this.agents.set(agent.id, agent);
     return agent;
+  }
+
+  addSubscription(callerAgentId: string, childAgentId: string): void {
+    if (
+      !this.subscriptions.some(
+        (entry) => entry.callerAgentId === callerAgentId && entry.childAgentId === childAgentId,
+      )
+    ) {
+      this.subscriptions.push({ callerAgentId, childAgentId });
+    }
+  }
+
+  removeSubscription(callerAgentId: string, childAgentId: string): void {
+    for (let i = this.subscriptions.length - 1; i >= 0; i -= 1) {
+      const entry = this.subscriptions[i];
+      if (entry && entry.callerAgentId === callerAgentId && entry.childAgentId === childAgentId) {
+        this.subscriptions.splice(i, 1);
+      }
+    }
+  }
+
+  createSubscriptionObserver(): SubscriptionObserver {
+    return {
+      readLocalSubscriptions: async () => this.subscriptions.map((entry) => ({ ...entry })),
+    };
   }
 
   linkHost(host: FakeHost, opts: { status?: "online" | "offline"; enabled?: boolean } = {}): void {
@@ -118,6 +157,7 @@ class FakeHost {
       persistence: null,
       title: rec.title,
       labels: rec.labels,
+      metadata: { ...rec.metadata },
       archivedAt: rec.archivedAt,
     };
   }
@@ -243,6 +283,18 @@ class FakeHost {
                 };
               },
             },
+            setMetadata: async (patch: Record<string, JsonValue>) => {
+              const rec = this.agents.get(agentId);
+              if (!rec) throw new Error(`Agent ${agentId} not found`);
+              rec.setMetadataCalls.push({ ...patch });
+              for (const [key, value] of Object.entries(patch)) {
+                if (value === null) {
+                  delete rec.metadata[key];
+                } else {
+                  rec.metadata[key] = value;
+                }
+              }
+            },
             send: async (text: string, options: Record<string, unknown> = {}) => {
               const rec = this.agents.get(agentId);
               if (!rec) throw new Error(`Agent ${agentId} not found`);
@@ -296,7 +348,7 @@ function makeHookAgent(record: FakeAgentRecord) {
     cwd: "/repo",
     title: record.title,
     background: false,
-    metadata: {},
+    metadata: { ...record.metadata },
   };
 }
 
@@ -340,10 +392,14 @@ describe("BeaconController", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
       }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
-    const controller = new BeaconController({ logger: { info: () => {}, warn: () => {}, error: () => {} } });
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
 
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     await vi.advanceTimersByTimeAsync(1000);
     addAssistantTurn(child, "t1", "CONTROL_DONE", undefined, new Date().toISOString());
     await controller.onTurnAfter(
@@ -385,11 +441,15 @@ describe("BeaconController", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
       }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
-    const controller = new BeaconController({ logger: { info: () => {}, warn: () => {}, error: () => {} } });
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
 
     // Turn 1: covered by daemon agent_finished
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(child, "t1", "ARMED_T1", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
@@ -458,11 +518,15 @@ describe("BeaconController", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
       }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
-    const controller = new BeaconController({ logger: { info: () => {}, warn: () => {}, error: () => {} } });
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
 
     // Turn 1: child ends with send_agent_prompt (INTERIM_T1), so reportTracker ends daemon watch
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     const t1Ts = new Date().toISOString();
     child.timelineEntries.push({
       turnId: "t1",
@@ -527,13 +591,15 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-arch", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
     const logs: string[] = [];
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
     });
 
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(child, "t1", "DONE", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
@@ -553,11 +619,15 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-send", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
-    const controller = new BeaconController({ logger: { info: () => {}, warn: () => {}, error: () => {} } });
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
 
     // Case A: trailing send_agent_prompt -> deduped
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     child.timelineEntries.push({
       turnId: "t1",
       timestamp: new Date().toISOString(),
@@ -622,14 +692,16 @@ describe("BeaconController", () => {
     const b = host.addAgent(makeFakeAgent("b", { labels: { [PARENT_AGENT_ID_LABEL]: "a" } }));
     // Introduce cycle a -> b -> a
     a.labels[PARENT_AGENT_ID_LABEL] = "b";
+    host.addSubscription("a", b.id);
 
     const paseo = host.createApi();
     const logs: string[] = [];
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
     });
 
-    await controller.onTurnBefore({ agent: makeHookAgent(b), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(b), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(b, "t1", "CYCLE_DONE", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(b), turnId: "t1", outcome: { kind: "completed" } },
@@ -645,16 +717,21 @@ describe("BeaconController", () => {
     const selfParent = host.addAgent(
       makeFakeAgent("self-1", { labels: { [PARENT_AGENT_ID_LABEL]: "self-1" } }),
     );
+    host.addSubscription("self-1", selfParent.id);
     const selfLogs: string[] = [];
     const selfDepthController = new BeaconController({
       getSettings: () => ({ ...DEFAULT_BEACON_SETTINGS, maxParentDepth: 1 }),
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: {
         info: (m) => selfLogs.push(m),
         warn: (m) => selfLogs.push(m),
         error: (m) => selfLogs.push(m),
       },
     });
-    await selfDepthController.onTurnBefore({ agent: makeHookAgent(selfParent), turnId: "t1" });
+    await selfDepthController.onTurnBefore(
+      { agent: makeHookAgent(selfParent), turnId: "t1" },
+      makeContext(paseo),
+    );
     addAssistantTurn(selfParent, "t1", "SELF", undefined, new Date().toISOString());
     await selfDepthController.onTurnAfter(
       { agent: makeHookAgent(selfParent), turnId: "t1", outcome: { kind: "completed" } },
@@ -668,16 +745,18 @@ describe("BeaconController", () => {
     a.labels = {};
     const c = host.addAgent(makeFakeAgent("c", { labels: { [PARENT_AGENT_ID_LABEL]: "b" } }));
     const d = host.addAgent(makeFakeAgent("d", { labels: { [PARENT_AGENT_ID_LABEL]: "c" } }));
+    host.addSubscription(c.id, d.id);
     const depthLogs: string[] = [];
     const depthController = new BeaconController({
       getSettings: () => ({ ...DEFAULT_BEACON_SETTINGS, maxParentDepth: 2 }),
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: {
         info: (m) => depthLogs.push(m),
         warn: (m) => depthLogs.push(m),
         error: (m) => depthLogs.push(m),
       },
     });
-    await depthController.onTurnBefore({ agent: makeHookAgent(d), turnId: "t1" });
+    await depthController.onTurnBefore({ agent: makeHookAgent(d), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(d, "t1", "DEEP", undefined, new Date().toISOString());
     await depthController.onTurnAfter(
       { agent: makeHookAgent(d), turnId: "t1", outcome: { kind: "completed" } },
@@ -698,6 +777,7 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-cd", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
     const settings: BeaconSettingsValues = {
       ...DEFAULT_BEACON_SETTINGS,
@@ -706,11 +786,12 @@ describe("BeaconController", () => {
     };
     const controller = new BeaconController({
       getSettings: () => settings,
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
     const runChildTurn = async (turnId: string, text: string) => {
-      await controller.onTurnBefore({ agent: makeHookAgent(child), turnId });
+      await controller.onTurnBefore({ agent: makeHookAgent(child), turnId }, makeContext(paseo));
       addAssistantTurn(child, turnId, text, undefined, new Date().toISOString());
       await controller.onTurnAfter(
         { agent: makeHookAgent(child), turnId, outcome: { kind: "completed" } },
@@ -756,8 +837,12 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-cancel", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
-    const controller = new BeaconController({ logger: { info: () => {}, warn: () => {}, error: () => {} } });
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
 
     // Cancel via turn.before
     addAssistantTurn(child, "t1", "T1", undefined, new Date().toISOString());
@@ -816,6 +901,7 @@ describe("BeaconController", () => {
         labels: {
           [PARENT_AGENT_ID_LABEL]: remoteParent.id,
           [PARENT_SERVER_ID_LABEL]: remoteHost.serverId,
+          "paseo.completion-beacon": "on",
         },
         backgroundWork: { count: 1, runningCount: 1 },
         backgroundWorkItems: [
@@ -828,6 +914,7 @@ describe("BeaconController", () => {
         labels: {
           [PARENT_AGENT_ID_LABEL]: remoteParent.id,
           [PARENT_SERVER_ID_LABEL]: remoteHost.serverId,
+          "paseo.completion-beacon": "on",
         },
       }),
     );
@@ -836,6 +923,7 @@ describe("BeaconController", () => {
         labels: {
           [PARENT_AGENT_ID_LABEL]: remoteParent.id,
           [PARENT_SERVER_ID_LABEL]: remoteHost.serverId,
+          "paseo.completion-beacon": "on",
         },
       }),
     );
@@ -897,79 +985,97 @@ describe("BeaconController", () => {
   });
 
   it("wires hooks and settings cleanly through index.server.ts contribute()", async () => {
-    const host = new FakeHost();
-    const parent = host.addAgent(makeFakeAgent("p1"));
-    const child = host.addAgent(
-      makeFakeAgent("c1", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
-    );
-    const hooks = new Map<string, Array<(payload: unknown, ctx: PluginHookContext) => Promise<unknown>>>();
-    let settingsListener: ((state: PluginSettingsState<any>) => void) | undefined;
+    const tempHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), "beacon-contribute-")));
+    vi.stubEnv("PASEO_HOME", tempHome);
+    try {
+      const host = new FakeHost();
+      const parent = host.addAgent(makeFakeAgent("p1"));
+      const child = host.addAgent(
+        makeFakeAgent("c1", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+      );
+      writeFileSync(
+        path.join(tempHome, FINISH_SUBSCRIPTIONS_FILENAME),
+        JSON.stringify([{ id: "sub-c1", callerAgentId: parent.id, childAgentId: child.id }]),
+      );
+      const hooks = new Map<string, Array<(payload: unknown, ctx: PluginHookContext) => Promise<unknown>>>();
+      let settingsListener: ((state: PluginSettingsState<any>) => void) | undefined;
 
-    const fakeServer = {
-      registerSettings: () => ({
-        read: async () => ({
-          status: "ready" as const,
-          revision: "1",
-          values: { ...DEFAULT_BEACON_SETTINGS, settleDelayMs: 600 },
+      const fakeServer = {
+        registerSettings: () => ({
+          read: async () => ({
+            status: "ready" as const,
+            revision: "1",
+            values: { ...DEFAULT_BEACON_SETTINGS, settleDelayMs: 600 },
+          }),
+          subscribe: (listener: (state: PluginSettingsState<any>) => void) => {
+            settingsListener = listener;
+            return () => {
+              settingsListener = undefined;
+            };
+          },
         }),
-        subscribe: (listener: (state: PluginSettingsState<any>) => void) => {
-          settingsListener = listener;
+        addHook: (name: string, handler: unknown) => {
+          const list = hooks.get(name) ?? [];
+          list.push(handler as (payload: unknown, ctx: PluginHookContext) => Promise<unknown>);
+          hooks.set(name, list);
           return () => {
-            settingsListener = undefined;
+            hooks.delete(name);
           };
         },
-      }),
-      addHook: (name: string, handler: unknown) => {
-        const list = hooks.get(name) ?? [];
-        list.push(handler as (payload: unknown, ctx: PluginHookContext) => Promise<unknown>);
-        hooks.set(name, list);
-        return () => {
-          hooks.delete(name);
-        };
-      },
-      handle: () => {},
-      registerProvider: () => {},
-      registerUsageSource: () => {},
-      registerWorktreeManager: () => () => {},
-      registerTunnelProvider: () => () => {},
-      on: () => () => {},
-      before: () => () => {},
-      notifications: {
-        send: async () => ({ status: "sent" as const, notificationId: "n-1" }),
-      },
-    } as unknown as PluginServerContext;
+        handle: () => {},
+        registerProvider: () => {},
+        registerUsageSource: () => {},
+        registerWorktreeManager: () => () => {},
+        registerTunnelProvider: () => () => {},
+        on: () => () => {},
+        before: () => () => {},
+        notifications: {
+          send: async () => ({ status: "sent" as const, notificationId: "n-1" }),
+        },
+      } as unknown as PluginServerContext;
 
-    const cleanup = contribute(fakeServer);
-    const paseo = host.createApi();
-    addAssistantTurn(child, "t1", "WIRED_OK", undefined, new Date().toISOString());
+      const cleanup = contribute(fakeServer);
+      const paseo = host.createApi();
+      addAssistantTurn(child, "t1", "WIRED_OK", undefined, new Date().toISOString());
 
-    const turnAfter = hooks.get("agent.turn.after")?.[0];
-    expect(turnAfter).toBeDefined();
+      const turnBefore = hooks.get("agent.turn.before")?.[0];
+      const turnAfter = hooks.get("agent.turn.after")?.[0];
+      expect(turnBefore).toBeDefined();
+      expect(turnAfter).toBeDefined();
 
-    await turnAfter!(
-      {
-        agent: makeHookAgent(child),
-        turnId: "t1",
-        outcome: { kind: "completed" },
-      } satisfies PluginHookPayload<"agent.turn.after">,
-      makeContext(paseo),
-    );
+      await turnBefore!(
+        { agent: makeHookAgent(child), turnId: "t1" } satisfies PluginHookPayload<"agent.turn.before">,
+        makeContext(paseo),
+      );
+      await turnAfter!(
+        {
+          agent: makeHookAgent(child),
+          turnId: "t1",
+          outcome: { kind: "completed" },
+        } satisfies PluginHookPayload<"agent.turn.after">,
+        makeContext(paseo),
+      );
 
-    // Should follow configured 600ms settleDelayMs from settings.read()
-    await vi.advanceTimersByTimeAsync(650);
-    expect(parent.sentMessages).toHaveLength(1);
-    expect(parent.sentMessages[0]!.text).toContain("WIRED_OK");
-    expect(settingsListener).toBeDefined();
+      // Should follow configured 600ms settleDelayMs from settings.read()
+      await vi.advanceTimersByTimeAsync(650);
+      expect(parent.sentMessages).toHaveLength(1);
+      expect(parent.sentMessages[0]!.text).toContain("WIRED_OK");
+      expect(settingsListener).toBeDefined();
 
-    await cleanup?.();
-    expect(settingsListener).toBeUndefined();
-    expect(hooks.size).toBe(0);
+      await cleanup?.();
+      expect(settingsListener).toBeUndefined();
+      expect(hooks.size).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 
   it("aborts mid-probe when parent is archived during settle, via archive hook, or right before send()", async () => {
     const host = new FakeHost();
     const logs: string[] = [];
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
     });
     const paseo = host.createApi();
@@ -979,7 +1085,8 @@ describe("BeaconController", () => {
     const c1 = host.addAgent(
       makeFakeAgent("c-arch-hook", { labels: { [PARENT_AGENT_ID_LABEL]: p1.id } }),
     );
-    await controller.onTurnBefore({ agent: makeHookAgent(c1), turnId: "t1" });
+    host.addSubscription(p1.id, c1.id);
+    await controller.onTurnBefore({ agent: makeHookAgent(c1), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(c1, "t1", "HOOK_ARCH", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(c1), turnId: "t1", outcome: { kind: "completed" } },
@@ -1002,12 +1109,13 @@ describe("BeaconController", () => {
     const c2 = host.addAgent(
       makeFakeAgent("c-arch-race", { labels: { [PARENT_AGENT_ID_LABEL]: p2.id } }),
     );
+    host.addSubscription(p2.id, c2.id);
     p2.onRefresh = (rec) => {
       if (rec.refreshCount === 2) {
         rec.archivedAt = new Date().toISOString();
       }
     };
-    await controller.onTurnBefore({ agent: makeHookAgent(c2), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(c2), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(c2, "t1", "RACE_ARCH", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(c2), turnId: "t1", outcome: { kind: "completed" } },
@@ -1024,10 +1132,11 @@ describe("BeaconController", () => {
     const c3 = host.addAgent(
       makeFakeAgent("c-arch-timeline", { labels: { [PARENT_AGENT_ID_LABEL]: p3.id } }),
     );
+    host.addSubscription(p3.id, c3.id);
     c3.onTimelineRefetch = () => {
       p3.archivedAt = new Date().toISOString();
     };
-    await controller.onTurnBefore({ agent: makeHookAgent(c3), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(c3), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(c3, "t1", "TIMELINE_ARCH", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(c3), turnId: "t1", outcome: { kind: "completed" } },
@@ -1047,13 +1156,15 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-seq", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const logs: string[] = [];
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
     });
     const paseo = host.createApi();
 
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(child, "t1", "SEQ_DONE", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
@@ -1091,11 +1202,13 @@ describe("BeaconController", () => {
     const parent = host.addAgent(makeFakeAgent("parent-guards"));
     const paseo = host.createApi();
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
     const runProbeFor = async (child: FakeAgentRecord, turnId: string) => {
-      await controller.onTurnBefore({ agent: makeHookAgent(child), turnId });
+      host.addSubscription(parent.id, child.id);
+      await controller.onTurnBefore({ agent: makeHookAgent(child), turnId }, makeContext(paseo));
       addAssistantTurn(child, turnId, `DONE_${child.id}`, undefined, new Date().toISOString());
       await controller.onTurnAfter(
         { agent: makeHookAgent(child), turnId, outcome: { kind: "completed" } },
@@ -1169,14 +1282,16 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("child-ls3", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
     const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
     // Sub-case A: Turn 1's task finishes before Turn 1 end; Turn 1 emits terminal agent_finished,
     // Turn 2 immediately wakes from <task-notification> and runs longer than FINISH_NOTICE_GRACE_MS.
-    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" });
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
     addAssistantTurn(child, "t1", "Moved to background...", undefined, new Date().toISOString());
     await controller.onTurnAfter(
       { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
@@ -1261,12 +1376,14 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("c-kill", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
 
     // Part 1: enabled: false initially skips scheduling
     let enabled = false;
     const controller = new BeaconController({
       getSettings: () => ({ ...DEFAULT_BEACON_SETTINGS, enabled, settleDelayMs: 1000 }),
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
     addAssistantTurn(child, "t1", "DISABLED_INIT", undefined, new Date().toISOString());
@@ -1315,6 +1432,7 @@ describe("BeaconController", () => {
     const cleanup = contribute(fakeServer);
     const turnAfter = hooks.get("agent.turn.after")![0]!;
     addAssistantTurn(child, "t3", "SUB_OFF", undefined, new Date().toISOString());
+    child.metadata[SUBSCRIBED_PARENT_METADATA_KEY] = parent.id;
     await turnAfter(
       { agent: makeHookAgent(child), turnId: "t3", outcome: { kind: "completed" } },
       makeContext(paseo),
@@ -1337,6 +1455,7 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("c-out", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const paseo = host.createApi();
 
     let notifyOnOutcomes: BeaconSettingsValues["notifyOnOutcomes"] = ["completed", "failed"];
@@ -1347,6 +1466,7 @@ describe("BeaconController", () => {
         pairCooldownMs: 0,
         notifyOnOutcomes,
       }),
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
@@ -1406,6 +1526,7 @@ describe("BeaconController", () => {
         labels: {
           [PARENT_AGENT_ID_LABEL]: remoteParent.id,
           [PARENT_SERVER_ID_LABEL]: remoteOnline.serverId,
+          "paseo.completion-beacon": "on",
         },
       }),
     );
@@ -1414,6 +1535,7 @@ describe("BeaconController", () => {
         labels: {
           [PARENT_AGENT_ID_LABEL]: offlineParent.id,
           [PARENT_SERVER_ID_LABEL]: remoteOffline.serverId,
+          "paseo.completion-beacon": "on",
         },
       }),
     );
@@ -1470,6 +1592,7 @@ describe("BeaconController", () => {
     const child = host.addAgent(
       makeFakeAgent("c-clean", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, child.id);
     const rootAgent = host.addAgent(makeFakeAgent("root-no-parent"));
     const paseo = host.createApi();
 
@@ -1485,6 +1608,7 @@ describe("BeaconController", () => {
         }
         return DEFAULT_BEACON_SETTINGS;
       },
+      subscriptionObserver: host.createSubscriptionObserver(),
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
@@ -1526,6 +1650,7 @@ describe("BeaconController", () => {
     const multiChild = host.addAgent(
       makeFakeAgent("c-multi", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
     );
+    host.addSubscription(parent.id, multiChild.id);
     addAssistantTurn(multiChild, "t1", "OLD_TURN_1", undefined, new Date().toISOString());
     multiChild.timelineEntries.push({
       turnId: "t2",
@@ -1540,6 +1665,7 @@ describe("BeaconController", () => {
       },
     });
     addAssistantTurn(multiChild, "t2", "LATEST_TURN_2", undefined, new Date().toISOString());
+    await controller.onTurnBefore({ agent: makeHookAgent(multiChild), turnId: "t2" }, makeContext(paseo));
     await controller.onTurnAfter(
       { agent: makeHookAgent(multiChild), turnId: "t2", outcome: { kind: "completed" } },
       makeContext(paseo),
@@ -1549,6 +1675,463 @@ describe("BeaconController", () => {
     expect(parent.sentMessages[0]!.text).toContain("LATEST_TURN_2");
     expect(parent.sentMessages[0]!.text).not.toContain("OLD_TURN_1");
 
+    controller.dispose();
+  });
+
+  it("stays silent when parent never subscribed or created child with notifyOnFinish: false", async () => {
+    const host = new FakeHost();
+    const parent = host.addAgent(makeFakeAgent("p-unsub"));
+    const child = host.addAgent(
+      makeFakeAgent("c-no-notify", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+    );
+    const logs: string[] = [];
+    const paseo = host.createApi();
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
+    });
+
+    // Turn 1 (notifyOnFinish: false -> no record in finish-subscriptions.json)
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
+    addAssistantTurn(child, "t1", "NO_NOTIFY_T1", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+
+    // Turn 2 (heartbeat turn)
+    await vi.advanceTimersByTimeAsync(5000);
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t2" }, makeContext(paseo));
+    addAssistantTurn(child, "t2", "NO_NOTIFY_T2", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(parent.sentMessages).toHaveLength(0);
+    expect(parent.refreshCount).toBe(0);
+    expect(parent.queueListCount).toBe(0);
+    expect(parent.timelineRefetchCount).toBe(0);
+    expect(child.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBeUndefined();
+    expect(logs.some((line) => line.includes("not subscribed; skipped"))).toBe(true);
+    controller.dispose();
+  });
+
+  it("latches subscription from disk, survives watch end and plugin reload via child.metadata, and seeds at startup", async () => {
+    const host = new FakeHost();
+    const parent = host.addAgent(makeFakeAgent("p-reload"));
+    const child = host.addAgent(
+      makeFakeAgent("c-reload", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+    );
+    host.addSubscription(parent.id, child.id);
+    const paseo = host.createApi();
+
+    const controller1 = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // Turn 1: agent.turn.before observes finish-subscriptions.json and persists metadata latch
+    await controller1.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
+    expect(child.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBe(parent.id);
+
+    addAssistantTurn(child, "t1", "ARMED_T1", undefined, new Date().toISOString());
+    await controller1.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    // Daemon delivers Turn 1 finish notice and removes subscription from store
+    parent.timelineEntries.push({
+      turnId: "p-t1",
+      timestamp: new Date().toISOString(),
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:native-reload-t1",
+        name: "agent_finished",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "plain_text",
+          label: child.id,
+          text: `Agent ${child.id} finished.`,
+          icon: "bot",
+        },
+      },
+    });
+    host.removeSubscription(parent.id, child.id);
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(parent.sentMessages).toHaveLength(0);
+
+    // Simulate plugin reload: dispose controller1 and create a brand-new controller2 with empty store
+    controller1.dispose();
+    const controller2 = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await controller2.onTurnBefore({ agent: makeHookAgent(child), turnId: "t2" }, makeContext(paseo));
+    addAssistantTurn(child, "t2", "RELOAD_BEACON_T2", undefined, new Date().toISOString());
+    await controller2.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(2600);
+
+    expect(parent.sentMessages).toHaveLength(1);
+    expect(parent.sentMessages[0]!.text).toContain("RELOAD_BEACON_T2");
+    expect(child.setMetadataCalls).toHaveLength(1);
+    controller2.dispose();
+
+    // Also verify startup seedSubscriptions() + pre-settle onTurnAfter catch (when turn.before was missed)
+    const childSeeded = host.addAgent(
+      makeFakeAgent("c-seeded", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+    );
+    const childPreSettle = host.addAgent(
+      makeFakeAgent("c-presettle", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+    );
+    host.addSubscription(parent.id, childSeeded.id);
+    const controller3 = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    await controller3.seedSubscriptions();
+    host.removeSubscription(parent.id, childSeeded.id);
+
+    addAssistantTurn(childSeeded, "t1", "SEEDED_OK", undefined, new Date().toISOString());
+    await controller3.onTurnAfter(
+      { agent: makeHookAgent(childSeeded), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+
+    // Mid-Turn-1 plugin reload: turn.before missed, record still on disk during pre-settle turn.after
+    host.addSubscription(parent.id, childPreSettle.id);
+    addAssistantTurn(childPreSettle, "t1", "PRESETTLE_OK", undefined, new Date().toISOString());
+    await controller3.onTurnAfter(
+      { agent: makeHookAgent(childPreSettle), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    host.removeSubscription(parent.id, childPreSettle.id);
+
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(parent.sentMessages).toHaveLength(3);
+    expect(parent.sentMessages.map((m) => m.text).join("\n")).toContain("SEEDED_OK");
+    expect(parent.sentMessages.map((m) => m.text).join("\n")).toContain("PRESETTLE_OK");
+    controller3.dispose();
+  });
+
+  it("fails closed silently and logs once when finish-subscriptions.json is missing, unreadable, or garbage", async () => {
+    const tempDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "beacon-ctrl-store-")));
+    try {
+      const host = new FakeHost();
+      const parent = host.addAgent(makeFakeAgent("p-err"));
+      const child = host.addAgent(
+        makeFakeAgent("c-err", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+      );
+      const paseo = host.createApi();
+
+      // 1. Missing file: silent, 0 warnings, no crash
+      const missingLogs: string[] = [];
+      const missingController = new BeaconController({
+        subscriptionObserver: createJsonFinishSubscriptionObserver({
+          filePath: path.join(tempDir, "missing.json"),
+          logger: { warn: (m) => missingLogs.push(m) },
+        }),
+        logger: { info: () => {}, warn: (m) => missingLogs.push(m), error: (m) => missingLogs.push(m) },
+      });
+      await missingController.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
+      addAssistantTurn(child, "t1", "MISSING_T1", undefined, new Date().toISOString());
+      await missingController.onTurnAfter(
+        { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
+        makeContext(paseo),
+      );
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(parent.sentMessages).toHaveLength(0);
+      expect(missingLogs).toEqual([]);
+      missingController.dispose();
+
+      // 2. Unreadable path (directory): silent, warned once across multiple turns
+      const dirPath = path.join(tempDir, "unreadable-dir");
+      mkdirSync(dirPath);
+      const unreadableLogs: string[] = [];
+      const unreadableController = new BeaconController({
+        subscriptionObserver: createJsonFinishSubscriptionObserver({
+          filePath: dirPath,
+          logger: { warn: (m) => unreadableLogs.push(m) },
+        }),
+        logger: {
+          info: () => {},
+          warn: (m) => unreadableLogs.push(m),
+          error: (m) => unreadableLogs.push(m),
+        },
+      });
+      for (const turnId of ["t1", "t2"]) {
+        await unreadableController.onTurnBefore(
+          { agent: makeHookAgent(child), turnId },
+          makeContext(paseo),
+        );
+        addAssistantTurn(child, turnId, `UNREAD_${turnId}`, undefined, new Date().toISOString());
+        await unreadableController.onTurnAfter(
+          { agent: makeHookAgent(child), turnId, outcome: { kind: "completed" } },
+          makeContext(paseo),
+        );
+      }
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(parent.sentMessages).toHaveLength(0);
+      expect(unreadableLogs).toHaveLength(1);
+      unreadableController.dispose();
+
+      // 3. Garbage JSON: silent, warned once across multiple turns
+      const garbageFile = path.join(tempDir, "garbage.json");
+      writeFileSync(garbageFile, "<<<corrupt>>>");
+      const garbageLogs: string[] = [];
+      const garbageController = new BeaconController({
+        subscriptionObserver: createJsonFinishSubscriptionObserver({
+          filePath: garbageFile,
+          logger: { warn: (m) => garbageLogs.push(m) },
+        }),
+        logger: {
+          info: () => {},
+          warn: (m) => garbageLogs.push(m),
+          error: (m) => garbageLogs.push(m),
+        },
+      });
+      for (const turnId of ["t3", "t4"]) {
+        await garbageController.onTurnBefore(
+          { agent: makeHookAgent(child), turnId },
+          makeContext(paseo),
+        );
+        addAssistantTurn(child, turnId, `GARBAGE_${turnId}`, undefined, new Date().toISOString());
+        await garbageController.onTurnAfter(
+          { agent: makeHookAgent(child), turnId, outcome: { kind: "completed" } },
+          makeContext(paseo),
+        );
+      }
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(parent.sentMessages).toHaveLength(0);
+      expect(garbageLogs).toHaveLength(1);
+      garbageController.dispose();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("honours label 'on'/'off' overrides and subscriptionGate: 'label-only'", async () => {
+    const host = new FakeHost();
+    const parent = host.addAgent(makeFakeAgent("p-labels"));
+    const optedIn = host.addAgent(
+      makeFakeAgent("c-opt-in", {
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: parent.id,
+          "paseo.completion-beacon": "on",
+        },
+      }),
+    );
+    const optedOutLatched = host.addAgent(
+      makeFakeAgent("c-opt-out-latched", {
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: parent.id,
+          "paseo.completion-beacon": "off",
+        },
+        metadata: { [SUBSCRIBED_PARENT_METADATA_KEY]: parent.id },
+      }),
+    );
+    const unlabelledLatched = host.addAgent(
+      makeFakeAgent("c-unlabelled-latched", {
+        labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+        metadata: { [SUBSCRIBED_PARENT_METADATA_KEY]: parent.id },
+      }),
+    );
+    host.addSubscription(parent.id, optedOutLatched.id);
+
+    const readSpy = vi.fn(async () => [{ callerAgentId: parent.id, childAgentId: optedOutLatched.id }]);
+    let subscriptionGate: BeaconSettingsValues["subscriptionGate"] = "subscribed";
+    const paseo = host.createApi();
+    const controller = new BeaconController({
+      getSettings: () => ({
+        ...DEFAULT_BEACON_SETTINGS,
+        subscriptionGate,
+        settleDelayMs: 500,
+        pairCooldownMs: 0,
+      }),
+      subscriptionObserver: { readLocalSubscriptions: readSpy },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // In "subscribed" mode: "on" sends without subscription; "off" suppresses even latched subscription
+    addAssistantTurn(optedIn, "t1", "OPTED_IN_OK", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(optedIn), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    addAssistantTurn(optedOutLatched, "t1", "OPTED_OUT_BLOCKED", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(optedOutLatched), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    expect(parent.sentMessages).toHaveLength(1);
+    expect(parent.sentMessages[0]!.text).toContain("OPTED_IN_OK");
+
+    // In "label-only" mode: skips disk reads and ignores metadata latch unless label === "on"
+    readSpy.mockClear();
+    subscriptionGate = "label-only";
+    await controller.onTurnBefore(
+      { agent: makeHookAgent(unlabelledLatched), turnId: "t2" },
+      makeContext(paseo),
+    );
+    addAssistantTurn(unlabelledLatched, "t2", "LABEL_ONLY_BLOCKED", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(unlabelledLatched), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    addAssistantTurn(optedIn, "t2", "LABEL_ONLY_ON_OK", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(optedIn), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(600);
+
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(parent.sentMessages).toHaveLength(2);
+    expect(parent.sentMessages[1]!.text).toContain("LABEL_ONLY_ON_OK");
+    controller.dispose();
+  });
+
+  it("does not latch unrelated peer callers or fire for a re-parented child", async () => {
+    const host = new FakeHost();
+    const parent = host.addAgent(makeFakeAgent("p-owner"));
+    const otherParent = host.addAgent(makeFakeAgent("p-new"));
+    const peer = host.addAgent(makeFakeAgent("peer-caller"));
+    const child = host.addAgent(
+      makeFakeAgent("c-peer", { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } }),
+    );
+    const paseo = host.createApi();
+    const controller = new BeaconController({
+      subscriptionObserver: host.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // Only an unrelated peer subscribed via send_agent_prompt -> parent must stay unlatched
+    host.addSubscription(peer.id, child.id);
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t1" }, makeContext(paseo));
+    addAssistantTurn(child, "t1", "PEER_ONLY", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(parent.sentMessages).toHaveLength(0);
+    expect(child.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBeUndefined();
+
+    // Parent subscribes -> latched for parent, then child is re-parented to otherParent -> must stay silent
+    host.addSubscription(parent.id, child.id);
+    await controller.onTurnBefore({ agent: makeHookAgent(child), turnId: "t2" }, makeContext(paseo));
+    expect(child.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBe(parent.id);
+
+    child.labels[PARENT_AGENT_ID_LABEL] = otherParent.id;
+    addAssistantTurn(child, "t2", "REPARENTED", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(child), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(otherParent.sentMessages).toHaveLength(0);
+    expect(parent.sentMessages).toHaveLength(0);
+    controller.dispose();
+  });
+
+  it("latches via genuine daemon finish notices (including remote observeOnly), and never via plain agent_message", async () => {
+    const localHost = new FakeHost("host-child");
+    const remoteHost = new FakeHost("host-parent");
+    localHost.linkHost(remoteHost, { status: "online", enabled: true });
+
+    const remoteParent = remoteHost.addAgent(makeFakeAgent("rp-obs"));
+    const remoteChild = localHost.addAgent(
+      makeFakeAgent("rc-obs", {
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: remoteParent.id,
+          [PARENT_SERVER_ID_LABEL]: remoteHost.serverId,
+        },
+      }),
+    );
+
+    const localParent = localHost.addAgent(makeFakeAgent("lp-msg"));
+    const localChild = localHost.addAgent(
+      makeFakeAgent("lc-msg", {
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: localParent.id,
+          "paseo.completion-beacon": "on",
+        },
+      }),
+    );
+
+    const paseo = localHost.createApi();
+    const controller = new BeaconController({
+      getSettings: () => ({ ...DEFAULT_BEACON_SETTINGS, settleDelayMs: 500, pairCooldownMs: 0 }),
+      subscriptionObserver: localHost.createSubscriptionObserver(),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // 1. Plain agent_message on parent timeline must NOT latch subscription
+    addAssistantTurn(localChild, "t1", "PLAIN_MSG", undefined, new Date().toISOString());
+    localParent.timelineEntries.push({
+      turnId: "lp-t1",
+      timestamp: new Date().toISOString(),
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:plain-msg-1",
+        name: "agent_message",
+        status: "completed",
+        error: null,
+        agentMessage: { event: "message", sender: { id: localChild.id }, text: "hi" },
+        detail: { type: "plain_text", text: "hi", icon: "bot" },
+      },
+    });
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(localChild), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    expect(localChild.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBeUndefined();
+
+    // 2. Remote unlatched child Turn 1: observeOnly probes remoteParent, sees agent_finished -> latches
+    addAssistantTurn(remoteChild, "t1", "REMOTE_T1", undefined, new Date().toISOString());
+    remoteParent.timelineEntries.push({
+      turnId: "rp-t1",
+      timestamp: new Date().toISOString(),
+      item: {
+        type: "tool_call",
+        callId: "paseo-agent-message:remote-native-t1",
+        name: "agent_finished",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "plain_text",
+          label: remoteChild.id,
+          text: `Agent ${remoteChild.id} finished.`,
+          icon: "bot",
+        },
+      },
+    });
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(remoteChild), turnId: "t1", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    expect(remoteParent.sentMessages).toHaveLength(0);
+    expect(remoteChild.metadata[SUBSCRIBED_PARENT_METADATA_KEY]).toBe(remoteParent.id);
+
+    // Turn 2 (watch ended) now delivers beacon because Turn 1 latched remoteParent
+    addAssistantTurn(remoteChild, "t2", "REMOTE_T2_BEACON", undefined, new Date().toISOString());
+    await controller.onTurnAfter(
+      { agent: makeHookAgent(remoteChild), turnId: "t2", outcome: { kind: "completed" } },
+      makeContext(paseo),
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    expect(remoteParent.sentMessages).toHaveLength(1);
+    expect(remoteParent.sentMessages[0]!.text).toContain("REMOTE_T2_BEACON");
     controller.dispose();
   });
 });

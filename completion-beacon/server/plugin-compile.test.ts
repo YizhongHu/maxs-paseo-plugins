@@ -184,6 +184,7 @@ describe("completion-beacon compiler compatibility (Paseo 0.19.1 rules)", () => 
       "server/beacon-controller.server.ts",
       "server/beacon-decision.server.ts",
       "server/beacon-guards.server.ts",
+      "server/subscription-store.server.ts",
       "shared/beacon.shared.ts",
     ]);
     const errors = sources.flatMap((file) =>
