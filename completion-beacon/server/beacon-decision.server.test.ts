@@ -3,7 +3,9 @@ import { MAX_OUTCOME_DETAIL_CHARS } from "../shared/beacon.shared";
 import {
   buildBeaconMessageId,
   computeCoverageCutoffs,
+  evaluateSubscriptionGate,
   extractLastAssistantMessage,
+  findParentQueueCoverage,
   findParentTimelineCoverage,
   formatBeaconBody,
   hasNonBeaconParentActivitySince,
@@ -329,7 +331,11 @@ describe("coverage dedupe helpers", () => {
       turnEndMs - 2000,
       turnEndMs - 2000,
     );
-    expect(first).toEqual({ covered: true, callId: "paseo-agent-message:native-t1" });
+    expect(first).toEqual({
+      covered: true,
+      callId: "paseo-agent-message:native-t1",
+      kind: "daemon_notification",
+    });
 
     const second = findParentTimelineCoverage(
       timeline,
@@ -340,6 +346,196 @@ describe("coverage dedupe helpers", () => {
       new Set([first.callId!]),
     );
     expect(second).toEqual({ covered: false });
+  });
+
+  it("distinguishes daemon_notification from plain agent_message and self_beacon in queue and timeline coverage", () => {
+    const { notificationCutoffMs, messageCutoffMs } = computeCoverageCutoffs({
+      turnEndMs,
+      effectiveTurnStartMs: turnEndMs - 5000,
+      lastNonSendToolTimestampMs: null,
+    });
+
+    expect(
+      findParentQueueCoverage(
+        [
+          {
+            id: "q-msg",
+            enqueuedAt: "2026-12-12T17:05:00.100Z",
+            held: false,
+            sender: { kind: "agent_message", agentId: childId },
+          },
+        ],
+        childId,
+        notificationCutoffMs,
+        messageCutoffMs,
+      ),
+    ).toEqual({ covered: true, kind: "agent_message" });
+
+    expect(
+      findParentQueueCoverage(
+        [
+          {
+            id: "q-notif",
+            enqueuedAt: "2026-12-12T17:05:00.100Z",
+            held: false,
+            sender: { kind: "agent_notification", agentId: childId, event: "finished" },
+          },
+        ],
+        childId,
+        notificationCutoffMs,
+        messageCutoffMs,
+      ),
+    ).toEqual({ covered: true, kind: "daemon_notification" });
+
+    expect(
+      findParentTimelineCoverage(
+        [
+          {
+            timestamp: "2026-12-12T17:05:00.100Z",
+            item: {
+              type: "tool_call",
+              callId: "paseo-agent-message:plain-1",
+              name: "agent_message",
+              status: "completed",
+              error: null,
+              agentMessage: { event: "message", sender: { id: childId }, text: "hi" },
+              detail: { type: "plain_text", text: "hi", icon: "bot" },
+            },
+          },
+        ],
+        childId,
+        "turn-1",
+        notificationCutoffMs,
+        messageCutoffMs,
+      ),
+    ).toEqual({
+      covered: true,
+      callId: "paseo-agent-message:plain-1",
+      kind: "agent_message",
+    });
+
+    expect(
+      findParentTimelineCoverage(
+        [
+          {
+            timestamp: "2026-12-12T17:05:00.100Z",
+            item: {
+              type: "tool_call",
+              callId: "paseo-agent-message:notif-1",
+              name: "agent_message",
+              status: "completed",
+              error: null,
+              agentMessage: { event: "finished", sender: { id: childId }, text: "done" },
+              detail: { type: "plain_text", text: "done", icon: "bot" },
+            },
+          },
+        ],
+        childId,
+        "turn-1",
+        notificationCutoffMs,
+        messageCutoffMs,
+      ),
+    ).toEqual({
+      covered: true,
+      callId: "paseo-agent-message:notif-1",
+      kind: "daemon_notification",
+    });
+
+    expect(
+      findParentTimelineCoverage(
+        [
+          {
+            timestamp: "2026-12-12T17:05:00.100Z",
+            item: {
+              type: "tool_call",
+              callId: `paseo-agent-message:completion-beacon:${childId}:turn-1`,
+              name: "agent_message",
+              status: "completed",
+              error: null,
+              detail: { type: "plain_text", text: "[completion-beacon] done", icon: "bot" },
+            },
+          },
+        ],
+        childId,
+        "turn-1",
+        notificationCutoffMs,
+        messageCutoffMs,
+      ),
+    ).toEqual({ covered: true, kind: "self_beacon" });
+  });
+});
+
+describe("evaluateSubscriptionGate", () => {
+  it("enforces fail-closed default, label overrides, label-only mode, and remote observeOnly", () => {
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "subscribed",
+        labelValue: "off",
+        isLatched: true,
+        isRemoteParent: false,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: false, reason: "label-off" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "label-only",
+        labelValue: "on",
+        isLatched: false,
+        isRemoteParent: false,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: true, observeOnly: false, reason: "label-on" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "label-only",
+        labelValue: undefined,
+        isLatched: true,
+        isRemoteParent: false,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: false, reason: "label-only-unopted" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "subscribed",
+        labelValue: undefined,
+        isLatched: false,
+        isRemoteParent: false,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: false, reason: "not-subscribed" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "subscribed",
+        labelValue: undefined,
+        isLatched: true,
+        isRemoteParent: false,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: true, observeOnly: false, reason: "latched" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "subscribed",
+        labelValue: undefined,
+        isLatched: false,
+        isRemoteParent: true,
+        remoteParentDelivery: true,
+      }),
+    ).toEqual({ allowed: true, observeOnly: true, reason: "remote-observe-only" });
+
+    expect(
+      evaluateSubscriptionGate({
+        subscriptionGate: "subscribed",
+        labelValue: undefined,
+        isLatched: false,
+        isRemoteParent: true,
+        remoteParentDelivery: false,
+      }),
+    ).toEqual({ allowed: false, reason: "not-subscribed" });
   });
 });
 
