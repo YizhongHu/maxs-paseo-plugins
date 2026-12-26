@@ -582,6 +582,60 @@ new injection and refuses running proxy requests; a mutation already dispatched 
 reported as outcome-unknown. The receiver trusts pairing and relay password possession; it cannot
 authenticate the originating caller separately.
 
+## Loopback HTTP relay tunnel
+
+For local HTTP or Streamable HTTP / SSE services that require per-request caller headers (such as
+per-agent `Authorization` bearer tokens and `Mcp-Session-Id`) over the Paseo relay without SSH,
+`cross-daemon` reads an optional owner-only (`0600`) configuration file at
+`$PASEO_HOME/plugin-data/cross-daemon/tunnels.json`:
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "listeners": [
+    {
+      "name": "example-service",
+      "enabled": true,
+      "listenHost": "127.0.0.1",
+      "listenPort": 13099,
+      "peer": "srv_exampleTarget",
+      "target": "example-service",
+      "deadlineMs": 60000,
+      "connectTimeoutMs": 10000,
+      "maxRequestBytes": 8388608,
+      "maxResponseBytes": 8388608
+    }
+  ],
+  "routes": [
+    {
+      "name": "example-service",
+      "enabled": true,
+      "targetUrl": "http://127.0.0.1:13001",
+      "allowedPeers": ["srv_exampleCaller"],
+      "deadlineMs": 60000,
+      "maxRequestBytes": 8388608,
+      "maxResponseBytes": 8388608
+    }
+  ]
+}
+```
+
+- **Loopback & allowlist boundaries**: `listenHost` only accepts `127.0.0.1` or `::1` (wildcard
+  addresses such as `0.0.0.0` are rejected). Each route on the receiving daemon only accepts
+  loopback `targetUrl`s without query/fragment, resolves paths without authority changes or prefix
+  escapes, and forwards only when `callerServerId` is in `allowedPeers` and inbound-allowed by
+  `peerAccess`.
+- **Off switch**: Setting `"enabled": false` in `tunnels.json` (or switching `cross-daemon` off in
+  settings) immediately closes active tunnel listeners and refuses forwarding without affecting other
+  `cross-daemon` tools or relay targets. When `tunnels.json` is absent, no listeners or tunnel
+  connections are created.
+- **Mixed-version compatibility**: Uses only Paseo `>= 0.19.1` `DaemonClient.invokePluginRpc` JSON
+  RPCs and the `carrier.hello` capability gate (supporting `0.19.1` through `0.22.4+` under
+  `policy: "capability"`), without requiring newer `pluginSubscriptions` features.
+- **Secrets**: `Authorization` values and payloads are never written to logs, plugin data files, or
+  command arguments.
+
 ## License
 
 MIT.
