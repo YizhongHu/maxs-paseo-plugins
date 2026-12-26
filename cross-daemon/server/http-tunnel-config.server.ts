@@ -81,6 +81,9 @@ function connectionHeaderNames(rawHeaders: readonly string[]): Set<string> {
   return tokens;
 }
 
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const INVALID_HEADER_VALUE_RE = /[^\t\x20-\x7e\x80-\xff]/;
+
 /**
  * Preserves header ordering and case while dropping hop-by-hop framing headers.
  */
@@ -97,7 +100,7 @@ export function filterForwardHeaders(
     if (HOP_BY_HOP_HEADERS.has(lower) || connectionTokens.has(lower)) continue;
     if (options.dropHost && lower === "host") continue;
     if (options.dropContentLength && lower === "content-length") continue;
-    if (/[\r\n\0:]/.test(name) || /[\r\n\0]/.test(value)) continue;
+    if (!VALID_HEADER_NAME_RE.test(name) || INVALID_HEADER_VALUE_RE.test(value)) continue;
     filtered.push([name, value]);
   }
   return filtered;

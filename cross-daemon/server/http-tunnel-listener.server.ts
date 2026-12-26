@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from "node:net";
 import type { CrossDaemonSettings, Peer } from "../shared/cross-daemon.shared";
 import {
+  HTTP_TUNNEL_DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   HTTP_TUNNEL_DEFAULT_STREAM_WAIT_MS,
   HTTP_TUNNEL_PROTOCOL_VERSION,
   isValidTunnelRequestPath,
@@ -67,6 +68,7 @@ export interface HttpTunnelListenerManagerOptions {
   readConfig?: (stateDir: string) => LocalTunnelConfig;
   watchConfig?: boolean;
   streamPullWaitMs?: number;
+  streamIdleTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -75,6 +77,7 @@ interface PoolEntry {
   password: string | undefined;
   connectPromise: Promise<TunnelPeerClient>;
   client?: TunnelPeerClient;
+  connected: boolean;
   unsubscribeStatus?: () => void;
   closed: boolean;
 }
@@ -98,6 +101,19 @@ function listenersEqual(a: TunnelListenerConfig, b: TunnelListenerConfig): boole
     a.maxRequestBytes === b.maxRequestBytes &&
     a.maxResponseBytes === b.maxResponseBytes
   );
+}
+
+function rpcHeadroomMs(budgetMs: number): number {
+  return Math.min(2_000, Math.max(150, Math.floor(budgetMs * 0.5)));
+}
+
+function isSseHeaders(pairs: readonly HttpHeaderPair[]): boolean {
+  for (const [name, value] of pairs) {
+    if (name.toLowerCase() === "content-type" && value.toLowerCase().includes("text/event-stream")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function findConfiguredPeer(peers: readonly Peer[], selector: string): Peer | undefined {
@@ -219,6 +235,7 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
   const pluginVersion = options.pluginVersion ?? CROSS_DAEMON_PLUGIN_VERSION;
   const loadConfig = options.readConfig ?? readLocalTunnelConfig;
   const streamPullWaitMs = options.streamPullWaitMs ?? HTTP_TUNNEL_DEFAULT_STREAM_WAIT_MS;
+  const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? HTTP_TUNNEL_DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   const now = options.now ?? Date.now;
 
   const pool = new Map<string, PoolEntry>();
@@ -342,7 +359,7 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
     const existing = pool.get(peer.serverId);
     if (existing) {
       const linkChanged = existing.link !== peer.link || existing.password !== peer.password;
-      const disconnected = existing.client !== undefined && existing.client.isConnected === false;
+      const disconnected = existing.connected && existing.client?.isConnected === false;
       if (existing.closed || linkChanged || disconnected) {
         evictEntry(peer.serverId, existing);
       } else {
@@ -359,6 +376,7 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
     const entry: PoolEntry = {
       link: peer.link,
       password: peer.password,
+      connected: false,
       closed: false,
       connectPromise: Promise.resolve() as unknown as Promise<TunnelPeerClient>,
     };
@@ -407,6 +425,7 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
         });
       }
       await awaitWithDeadline(client.connect(), connectBudget, undefined, "Peer connection timed out");
+      entry.connected = true;
       if (entry.closed) {
         await client.close().catch(() => {});
         throw new Error("Tunnel pool entry closed");
@@ -501,7 +520,8 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
     }
 
     const remainingMs = () => Math.max(0, deadlineAt - now());
-    if (remainingMs() <= 0) {
+    const initialBudgetMs = remainingMs();
+    if (initialBudgetMs <= 0) {
       res.off("close", onResClose);
       writeTextError(res, 504, "Tunnel request timed out");
       return;
@@ -517,10 +537,10 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
           path: rawUrl,
           headers: forwardedHeaders,
           bodyBase64: body.toString("base64"),
-          deadlineMs: Math.max(1, remainingMs()),
+          deadlineMs: initialBudgetMs,
           maxResponseBytes: listener.maxResponseBytes,
         }),
-        remainingMs(),
+        initialBudgetMs + rpcHeadroomMs(initialBudgetMs),
         clientAbort.signal,
         "Tunnel HTTP request timed out",
       );
@@ -540,7 +560,12 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
 
       if (reply.kind === "complete") {
         const replyBody = Buffer.from(reply.bodyBase64, "base64");
-        writeResponseHeaders(res, reply.status, reply.headers);
+        try {
+          writeResponseHeaders(res, reply.status, reply.headers);
+        } catch {
+          writeTextError(res, 502, "Tunnel peer returned invalid response headers");
+          return;
+        }
         if (method === "HEAD" || reply.status === 204 || reply.status === 304) {
           res.end();
         } else {
@@ -551,9 +576,28 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
       }
 
       // Streamed response (SSE / Streamable HTTP): write headers and initial chunk immediately, then pull.
-      writeResponseHeaders(res, reply.status, reply.headers);
-      res.flushHeaders?.();
+      const sseResponse = isSseHeaders(reply.headers);
       const initialChunk = Buffer.from(reply.chunkBase64, "base64");
+      let receivedBytes = initialChunk.byteLength;
+      if (!sseResponse && receivedBytes > listener.maxResponseBytes) {
+        void awaitWithDeadline(
+          acquired.client.invokePluginRpc("cross-daemon", "cross-daemon.tunnel-http-close", {
+            protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+            callerServerId,
+            streamId: reply.streamId,
+          }),
+          2_000,
+        ).catch(() => {});
+        writeTextError(res, 502, "Target response exceeds size limit");
+        return;
+      }
+      try {
+        writeResponseHeaders(res, reply.status, reply.headers);
+      } catch {
+        writeTextError(res, 502, "Tunnel peer returned invalid response headers");
+        return;
+      }
+      res.flushHeaders?.();
       await writeChunkWithBackpressure(res, initialChunk);
 
       if (reply.done) {
@@ -562,11 +606,23 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
       }
 
       let streamDone = false;
+      let lastDataAt = now();
       try {
         while (!streamDone && !clientAbort.signal.aborted && !disposed) {
+          let pullWait: number;
+          let pullRpcBudget: number;
+          if (sseResponse) {
+            const idleRem = lastDataAt + streamIdleTimeoutMs - now();
+            if (idleRem <= 0) break;
+            pullWait = Math.min(streamPullWaitMs, idleRem);
+            pullRpcBudget = pullWait + 5_000;
+          } else {
+            const rem = deadlineAt - now();
+            if (rem <= 0) break;
+            pullWait = Math.min(streamPullWaitMs, rem);
+            pullRpcBudget = Math.min(pullWait + 5_000, rem + rpcHeadroomMs(rem));
+          }
           const pullRequestId = randomUUID();
-          const pullWait = streamPullWaitMs;
-          const pullRpcBudget = pullWait + 5_000;
           const pullRaw = await awaitWithDeadline(
             acquired.client.invokePluginRpc("cross-daemon", "cross-daemon.tunnel-http-pull", {
               protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
@@ -590,6 +646,14 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
             return;
           }
           const chunk = Buffer.from(pullParsed.data.chunkBase64, "base64");
+          if (chunk.byteLength > 0) {
+            lastDataAt = now();
+            receivedBytes += chunk.byteLength;
+            if (!sseResponse && receivedBytes > listener.maxResponseBytes) {
+              res.destroy();
+              return;
+            }
+          }
           await writeChunkWithBackpressure(res, chunk);
           streamDone = pullParsed.data.done;
         }
@@ -703,6 +767,18 @@ export function createHttpTunnelListenerManager(options: HttpTunnelListenerManag
 
     if (desired.size === 0) {
       closeAllPool();
+    } else if (switchedOn && pool.size > 0) {
+      const peers = await options.readPeers();
+      const peerIds = new Set(peers.map((p) => p.serverId));
+      for (const [serverId, entry] of [...pool]) {
+        if (!peerIds.has(serverId) || !isPeerAllowed(switchedOn, serverId, "outbound")) {
+          evictEntry(serverId, entry);
+        }
+      }
+    }
+
+    if (watcher === null && options.watchConfig !== false && !disposed) {
+      void startConfigWatch();
     }
 
     for (const [name, current] of [...running]) {

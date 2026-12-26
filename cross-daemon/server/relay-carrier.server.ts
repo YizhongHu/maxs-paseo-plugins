@@ -60,11 +60,20 @@ export interface RelayCarrierServerInfo {
   features?: { plugins?: boolean; [key: string]: unknown } | null;
 }
 
+export type ConnectionStatusListener = (status: { status: string }) => void;
+
 export interface RelayCarrierClient {
   connect(): Promise<void>;
   close(): Promise<void>;
   getLastServerInfoMessage(): RelayCarrierServerInfo | null;
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
+  readonly isConnected?: boolean;
+  subscribeConnectionStatus?: (listener: ConnectionStatusListener) => () => void;
+}
+
+export interface HostDaemonClientAdapter extends RelayCarrierClient {
+  readonly isConnected: boolean;
+  subscribeConnectionStatus(listener: ConnectionStatusListener): () => void;
 }
 
 // The host's @getpaseo/client is loaded at runtime (see host-runtime.server.ts), so these are the
@@ -111,10 +120,37 @@ const loadDaemonClient: DaemonClientLoader = async () => {
 
 type DaemonClientConfigSource = DaemonClientConfig | (() => Promise<DaemonClientConfig>);
 
-export function createHostDaemonClient(config: DaemonClientConfigSource, load: DaemonClientLoader = loadDaemonClient): RelayCarrierClient {
+export function createHostDaemonClient(config: DaemonClientConfigSource, load: DaemonClientLoader = loadDaemonClient): HostDaemonClientAdapter {
   let client: RelayCarrierClient | undefined;
   let closeRequested = false;
+  let unsubscribeInner: (() => void) | undefined;
+  let lastStatus: { status: string } = { status: "idle" };
+  const listeners = new Set<ConnectionStatusListener>();
+
+  const notifyListeners = (status: { status: string }) => {
+    lastStatus = status;
+    for (const listener of [...listeners]) {
+      try {
+        listener(status);
+      } catch {
+        // Listener failures must not disrupt connection lifecycle cleanup.
+      }
+    }
+  };
+
   return {
+    get isConnected() {
+      if (closeRequested) return false;
+      if (typeof client?.isConnected === "boolean") return client.isConnected;
+      return lastStatus.status === "connected";
+    },
+    subscribeConnectionStatus(listener) {
+      listeners.add(listener);
+      listener(lastStatus);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     async connect() {
       // The host SDK is loaded here, per call. A missing host SDK must fail this
       // carrier call, not prevent the rest of cross-daemon from loading.
@@ -122,16 +158,30 @@ export function createHostDaemonClient(config: DaemonClientConfigSource, load: D
       const { DaemonClient } = await load();
       const created = new DaemonClient({ ...resolved, webSocketFactory: nodeWebSocketFactory });
       client = created;
+      if (typeof created.subscribeConnectionStatus === "function") {
+        unsubscribeInner = created.subscribeConnectionStatus((status) => {
+          notifyListeners(status);
+        });
+      }
       if (closeRequested) {
+        unsubscribeInner?.();
+        unsubscribeInner = undefined;
         await created.close();
         return;
       }
       await client.connect();
-      if (closeRequested) await client.close();
+      if (closeRequested) {
+        unsubscribeInner?.();
+        unsubscribeInner = undefined;
+        await client.close();
+      }
     },
     async close() {
       closeRequested = true;
+      unsubscribeInner?.();
+      unsubscribeInner = undefined;
       await client?.close();
+      notifyListeners({ status: "disposed" });
     },
     getLastServerInfoMessage() {
       return client?.getLastServerInfoMessage() ?? null;

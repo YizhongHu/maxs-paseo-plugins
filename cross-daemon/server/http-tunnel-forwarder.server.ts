@@ -46,19 +46,35 @@ interface ActiveStream {
   streamId: string;
   callerServerId: string;
   routeName: string;
+  isSse: boolean;
+  deadlineAt: number;
+  totalBytes: number;
+  maxResponseBytes: number;
   upstreamReq: ClientRequest;
   upstreamRes: IncomingMessage;
   chunks: Buffer[];
   queuedBytes: number;
   ended: boolean;
+  errorStatus: number | null;
+  errorCode: TunnelErrorCode | null;
   errorMessage: string | null;
   waiter: { resolve: () => void } | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  dataIdleTimer: ReturnType<typeof setTimeout> | null;
+  deadlineTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
 }
 
+function decodedBase64ByteLength(b64: string): number {
+  if (b64.length === 0) return 0;
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
 function pairsToOutgoingHeaders(pairs: readonly HttpHeaderPair[], bodyLength: number, method: string): OutgoingHttpHeaders {
-  const headers: Record<string, string | string[]> = {};
+  const headers = Object.create(null) as Record<string, string | string[]>;
   for (const [name, value] of pairs) {
     const existing = headers[name];
     if (existing === undefined) headers[name] = value;
@@ -68,7 +84,7 @@ function pairsToOutgoingHeaders(pairs: readonly HttpHeaderPair[], bodyLength: nu
   if (bodyLength > 0 || method === "POST" || method === "PUT" || method === "PATCH") {
     headers["content-length"] = String(bodyLength);
   }
-  return headers;
+  return headers as OutgoingHttpHeaders;
 }
 
 function errorReply(requestId: string, status: number, code: TunnelErrorCode, message: string): TunnelHttpOutput {
@@ -105,7 +121,43 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
       clearTimeout(stream.idleTimer);
       stream.idleTimer = null;
     }
+    if (stream.dataIdleTimer) {
+      clearTimeout(stream.dataIdleTimer);
+      stream.dataIdleTimer = null;
+    }
+    if (stream.deadlineTimer) {
+      clearTimeout(stream.deadlineTimer);
+      stream.deadlineTimer = null;
+    }
     activeStreams.delete(stream.streamId);
+    stream.upstreamReq.destroy();
+    wakeStream(stream);
+  };
+
+  const failStream = (
+    stream: ActiveStream,
+    status: number,
+    code: TunnelErrorCode,
+    message: string,
+    discardChunks = false,
+  ) => {
+    if (stream.closed || stream.ended || stream.errorMessage) return;
+    stream.errorStatus = status;
+    stream.errorCode = code;
+    stream.errorMessage = message;
+    stream.ended = true;
+    if (discardChunks) {
+      stream.chunks.length = 0;
+      stream.queuedBytes = 0;
+    }
+    if (stream.dataIdleTimer) {
+      clearTimeout(stream.dataIdleTimer);
+      stream.dataIdleTimer = null;
+    }
+    if (stream.deadlineTimer) {
+      clearTimeout(stream.deadlineTimer);
+      stream.deadlineTimer = null;
+    }
     stream.upstreamReq.destroy();
     wakeStream(stream);
   };
@@ -114,6 +166,13 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     if (stream.idleTimer) clearTimeout(stream.idleTimer);
     stream.idleTimer = setTimeout(() => {
       cleanupStream(stream);
+    }, streamIdleTimeoutMs);
+  };
+
+  const resetStreamDataIdleTimer = (stream: ActiveStream) => {
+    if (stream.dataIdleTimer) clearTimeout(stream.dataIdleTimer);
+    stream.dataIdleTimer = setTimeout(() => {
+      failStream(stream, 504, "timeout", "Tunnel target stream timed out");
     }, streamIdleTimeoutMs);
   };
 
@@ -176,6 +235,9 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     if (!auth.ok) return errorReply(input.requestId, auth.status, auth.code, auth.message);
     const { route } = auth;
 
+    if (decodedBase64ByteLength(input.bodyBase64) > route.maxRequestBytes) {
+      return errorReply(input.requestId, 413, "oversize", "Tunnel request body exceeds route limit");
+    }
     const body = Buffer.from(input.bodyBase64, "base64");
     if (body.byteLength > route.maxRequestBytes) {
       return errorReply(input.requestId, 413, "oversize", "Tunnel request body exceeds route limit");
@@ -189,6 +251,7 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     }
 
     const effectiveDeadlineMs = Math.min(input.deadlineMs, route.deadlineMs);
+    const deadlineAt = now() + effectiveDeadlineMs;
     const effectiveMaxResponseBytes = Math.min(input.maxResponseBytes, route.maxResponseBytes);
     const outgoingHeaders = pairsToOutgoingHeaders(filterIncomingPairHeaders(input.headers), body.byteLength, input.method);
     const doRequest = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
@@ -196,7 +259,7 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     return new Promise<TunnelHttpOutput>((resolve) => {
       let settled = false;
       let promotedStream: ActiveStream | null = null;
-      let upstreamRes: IncomingMessage | null = null;
+      let upstreamReq: ClientRequest | null = null;
       let promoteTimer: ReturnType<typeof setTimeout> | null = null;
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -218,136 +281,9 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
         resolve(reply);
       };
 
-      const upstreamReq = doRequest(
-        targetUrl,
-        {
-          method: input.method,
-          headers: outgoingHeaders,
-        },
-        (res) => {
-          upstreamRes = res;
-          const status = res.statusCode ?? 502;
-          const contentType = String(res.headers["content-type"] ?? "").toLowerCase();
-          const isSse = contentType.includes("text/event-stream");
-          const isBodylessStatus = status === 204 || status === 304 || input.method === "HEAD";
-
-          const promoteToStream = () => {
-            if (settled || promotedStream || responseEnded) return;
-            if (activeStreams.size >= MAX_ACTIVE_STREAMS) {
-              upstreamReq.destroy();
-              finishOnce(errorReply(input.requestId, 503, "unavailable", "Too many active tunnel streams"));
-              return;
-            }
-            const streamId = randomUUID();
-            const initial = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
-            chunks.length = 0;
-            const stream: ActiveStream = {
-              streamId,
-              callerServerId: input.callerServerId,
-              routeName: route.name,
-              upstreamReq,
-              upstreamRes: res,
-              chunks: [],
-              queuedBytes: 0,
-              ended: false,
-              errorMessage: null,
-              waiter: null,
-              idleTimer: null,
-              closed: false,
-            };
-            activeStreams.set(streamId, stream);
-            promotedStream = stream;
-            resetStreamIdleTimer(stream);
-            finishOnce({
-              kind: "stream",
-              requestId: input.requestId,
-              streamId,
-              status,
-              headers: filterForwardHeaders(res.rawHeaders, { dropContentLength: true }),
-              chunkBase64: initial.toString("base64"),
-              done: false,
-            });
-          };
-
-          res.on("data", (chunk: Buffer) => {
-            if (promotedStream) {
-              promotedStream.chunks.push(chunk);
-              promotedStream.queuedBytes += chunk.byteLength;
-              if (promotedStream.queuedBytes >= streamBufferLimitBytes) {
-                res.pause();
-              }
-              wakeStream(promotedStream);
-              return;
-            }
-            if (settled) return;
-            totalBytes += chunk.byteLength;
-            if (totalBytes > effectiveMaxResponseBytes) {
-              upstreamReq.destroy();
-              finishOnce(errorReply(input.requestId, 502, "oversize", "Target response exceeds size limit"));
-              return;
-            }
-            chunks.push(chunk);
-            if (isSse && totalBytes >= STREAM_IMMEDIATE_THRESHOLD_BYTES) {
-              promoteToStream();
-            }
-          });
-
-          res.on("end", () => {
-            responseEnded = true;
-            if (promotedStream) {
-              promotedStream.ended = true;
-              wakeStream(promotedStream);
-              return;
-            }
-            if (settled) return;
-            const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
-            const filteredHeaders = filterForwardHeaders(res.rawHeaders, {
-              dropContentLength: !isBodylessStatus,
-            });
-            finishOnce({
-              kind: "complete",
-              requestId: input.requestId,
-              status,
-              headers: filteredHeaders,
-              bodyBase64: bodyBuf.toString("base64"),
-            });
-          });
-
-          res.on("error", () => {
-            if (promotedStream) {
-              promotedStream.errorMessage = "Upstream response stream failed";
-              promotedStream.ended = true;
-              wakeStream(promotedStream);
-              return;
-            }
-            finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target response stream failed"));
-          });
-
-          res.on("close", () => {
-            if (responseEnded) return;
-            if (promotedStream) {
-              promotedStream.errorMessage = "Upstream response stream closed unexpectedly";
-              promotedStream.ended = true;
-              wakeStream(promotedStream);
-              return;
-            }
-            finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target response closed unexpectedly"));
-          });
-
-          if (!isBodylessStatus) {
-            const delayMs = isSse ? streamCoalesceMs : nonSseStreamThresholdMs;
-            promoteTimer = setTimeout(() => {
-              if (isSse || chunks.length > 0) {
-                promoteToStream();
-              }
-            }, Math.min(delayMs, Math.max(1, effectiveDeadlineMs - 1)));
-          }
-        },
-      );
-
       const abortInflight = () => {
         if (!settled) {
-          upstreamReq.destroy();
+          upstreamReq?.destroy();
           finishOnce(errorReply(input.requestId, 503, "unavailable", "Tunnel request aborted"));
         }
       };
@@ -355,22 +291,182 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
 
       const deadlineTimer = setTimeout(() => {
         if (settled || promotedStream) return;
-        upstreamReq.destroy();
+        upstreamReq?.destroy();
         finishOnce(errorReply(input.requestId, 504, "timeout", "Tunnel target request timed out"));
       }, effectiveDeadlineMs);
 
-      upstreamReq.on("error", () => {
-        if (promotedStream) {
-          promotedStream.errorMessage = "Target connection failed";
-          promotedStream.ended = true;
-          wakeStream(promotedStream);
-          return;
-        }
-        finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target unreachable"));
-      });
+      try {
+        upstreamReq = doRequest(
+          targetUrl,
+          {
+            method: input.method,
+            headers: outgoingHeaders,
+          },
+          (res) => {
+            const status = res.statusCode ?? 502;
+            const contentType = String(res.headers["content-type"] ?? "").toLowerCase();
+            const isSse = contentType.includes("text/event-stream");
+            const isBodylessStatus = status === 204 || status === 304 || input.method === "HEAD";
 
-      if (body.byteLength > 0) upstreamReq.write(body);
-      upstreamReq.end();
+            const promoteToStream = () => {
+              if (settled || promotedStream || responseEnded || !upstreamReq) return;
+              if (activeStreams.size >= MAX_ACTIVE_STREAMS) {
+                upstreamReq.destroy();
+                finishOnce(errorReply(input.requestId, 503, "unavailable", "Too many active tunnel streams"));
+                return;
+              }
+              const streamId = randomUUID();
+              const initial = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
+              chunks.length = 0;
+              const stream: ActiveStream = {
+                streamId,
+                callerServerId: input.callerServerId,
+                routeName: route.name,
+                isSse,
+                deadlineAt,
+                totalBytes,
+                maxResponseBytes: effectiveMaxResponseBytes,
+                upstreamReq,
+                upstreamRes: res,
+                chunks: [],
+                queuedBytes: 0,
+                ended: false,
+                errorStatus: null,
+                errorCode: null,
+                errorMessage: null,
+                waiter: null,
+                idleTimer: null,
+                dataIdleTimer: null,
+                deadlineTimer: null,
+                closed: false,
+              };
+              activeStreams.set(streamId, stream);
+              promotedStream = stream;
+              resetStreamIdleTimer(stream);
+              resetStreamDataIdleTimer(stream);
+              if (!isSse) {
+                const remainingBudgetMs = Math.max(1, deadlineAt - now());
+                stream.deadlineTimer = setTimeout(() => {
+                  failStream(stream, 504, "timeout", "Tunnel target request timed out", true);
+                }, remainingBudgetMs);
+              }
+              finishOnce({
+                kind: "stream",
+                requestId: input.requestId,
+                streamId,
+                status,
+                headers: filterForwardHeaders(res.rawHeaders, { dropContentLength: true }),
+                chunkBase64: initial.toString("base64"),
+                done: false,
+              });
+            };
+
+            res.on("data", (chunk: Buffer) => {
+              if (promotedStream) {
+                if (promotedStream.ended || promotedStream.closed) return;
+                resetStreamDataIdleTimer(promotedStream);
+                promotedStream.totalBytes += chunk.byteLength;
+                if (!promotedStream.isSse && promotedStream.totalBytes > promotedStream.maxResponseBytes) {
+                  failStream(promotedStream, 502, "oversize", "Target response exceeds size limit", true);
+                  return;
+                }
+                promotedStream.chunks.push(chunk);
+                promotedStream.queuedBytes += chunk.byteLength;
+                if (promotedStream.queuedBytes >= streamBufferLimitBytes) {
+                  res.pause();
+                }
+                wakeStream(promotedStream);
+                return;
+              }
+              if (settled) return;
+              totalBytes += chunk.byteLength;
+              if (totalBytes > effectiveMaxResponseBytes) {
+                upstreamReq?.destroy();
+                finishOnce(errorReply(input.requestId, 502, "oversize", "Target response exceeds size limit"));
+                return;
+              }
+              chunks.push(chunk);
+              if (isSse && totalBytes >= STREAM_IMMEDIATE_THRESHOLD_BYTES) {
+                promoteToStream();
+              }
+            });
+
+            res.on("end", () => {
+              responseEnded = true;
+              if (promotedStream) {
+                if (promotedStream.dataIdleTimer) {
+                  clearTimeout(promotedStream.dataIdleTimer);
+                  promotedStream.dataIdleTimer = null;
+                }
+                if (promotedStream.deadlineTimer) {
+                  clearTimeout(promotedStream.deadlineTimer);
+                  promotedStream.deadlineTimer = null;
+                }
+                promotedStream.ended = true;
+                wakeStream(promotedStream);
+                return;
+              }
+              if (settled) return;
+              const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
+              const filteredHeaders = filterForwardHeaders(res.rawHeaders, {
+                dropContentLength: !isBodylessStatus,
+              });
+              finishOnce({
+                kind: "complete",
+                requestId: input.requestId,
+                status,
+                headers: filteredHeaders,
+                bodyBase64: bodyBuf.toString("base64"),
+              });
+            });
+
+            res.on("error", () => {
+              if (promotedStream) {
+                failStream(promotedStream, 502, "upstream-error", "Upstream response stream failed");
+                return;
+              }
+              finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target response stream failed"));
+            });
+
+            res.on("close", () => {
+              if (responseEnded) return;
+              if (promotedStream) {
+                failStream(promotedStream, 502, "upstream-error", "Upstream response stream closed unexpectedly");
+                return;
+              }
+              finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target response closed unexpectedly"));
+            });
+
+            if (!isBodylessStatus) {
+              if (isSse) {
+                promoteTimer = setTimeout(() => {
+                  promoteToStream();
+                }, Math.min(streamCoalesceMs, Math.max(1, effectiveDeadlineMs - 1)));
+              } else if (nonSseStreamThresholdMs < effectiveDeadlineMs) {
+                promoteTimer = setTimeout(() => {
+                  if (chunks.length > 0) {
+                    promoteToStream();
+                  }
+                }, nonSseStreamThresholdMs);
+              }
+            }
+          },
+        );
+
+        upstreamReq.on("error", () => {
+          if (promotedStream) {
+            failStream(promotedStream, 502, "upstream-error", "Target connection failed");
+            return;
+          }
+          finishOnce(errorReply(input.requestId, 502, "upstream-error", "Target unreachable"));
+        });
+
+        if (body.byteLength > 0) upstreamReq.write(body);
+        upstreamReq.end();
+      } catch {
+        upstreamReq?.destroy();
+        finishOnce(errorReply(input.requestId, 400, "malformed", "Invalid tunnel HTTP headers"));
+      }
     });
   }
 
@@ -404,6 +500,13 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     resetStreamIdleTimer(stream);
 
     const drainChunks = (): TunnelHttpPullOutput | null => {
+      if (stream.errorMessage && (stream.errorCode === "oversize" || stream.errorCode === "timeout")) {
+        const status = stream.errorStatus ?? 502;
+        const code = stream.errorCode;
+        const message = stream.errorMessage;
+        cleanupStream(stream);
+        return pullErrorReply(input.requestId, status, code, message);
+      }
       if (stream.chunks.length > 0) {
         const combined = Buffer.concat(stream.chunks, stream.queuedBytes);
         stream.chunks.length = 0;
@@ -423,9 +526,11 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
         };
       }
       if (stream.errorMessage) {
+        const status = stream.errorStatus ?? 502;
+        const code = stream.errorCode ?? "upstream-error";
         const message = stream.errorMessage;
         cleanupStream(stream);
-        return pullErrorReply(input.requestId, 502, "upstream-error", message);
+        return pullErrorReply(input.requestId, status, code, message);
       }
       if (stream.ended) {
         cleanupStream(stream);
@@ -442,7 +547,11 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
     const immediate = drainChunks();
     if (immediate) return immediate;
 
-    const waitMs = Math.min(input.waitMs, HTTP_TUNNEL_MAX_STREAM_WAIT_MS);
+    let waitMs = Math.min(input.waitMs, HTTP_TUNNEL_MAX_STREAM_WAIT_MS);
+    if (!stream.isSse) {
+      const remaining = Math.max(0, stream.deadlineAt - now());
+      waitMs = Math.min(waitMs, remaining + 5);
+    }
     if (waitMs > 0 && !stream.closed) {
       await new Promise<void>((resolve) => {
         if (stream.waiter) {
@@ -462,11 +571,14 @@ export function createHttpTunnelForwarder(options: HttpTunnelForwarderOptions) {
       });
     }
 
+    if (!stream.isSse && !stream.closed && !stream.ended && now() >= stream.deadlineAt) {
+      failStream(stream, 504, "timeout", "Tunnel target request timed out", true);
+    }
+
     if (disposed || (stream.closed && !stream.ended && stream.chunks.length === 0 && !stream.errorMessage)) {
       return pullErrorReply(input.requestId, 503, "unavailable", "Tunnel stream closed");
     }
 
-    resetStreamIdleTimer(stream);
     const ready = drainChunks();
     if (ready) return ready;
 

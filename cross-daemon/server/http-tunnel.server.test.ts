@@ -21,7 +21,9 @@ import {
 } from "../shared/relay-carrier.shared";
 import { registerCrossDaemon } from "./cross-daemon.server";
 import { readLocalTunnelConfig, resolveTunnelTargetUrl, TUNNEL_CONFIG_FILE } from "./http-tunnel-config.server";
-import { handleRelayCarrierRequest, type RelayCarrierClientFactory } from "./relay-carrier.server";
+import { createHttpTunnelForwarder } from "./http-tunnel-forwarder.server";
+import { createHttpTunnelListenerManager } from "./http-tunnel-listener.server";
+import { createHostDaemonClient, createRelayCompatibilityCache, handleRelayCarrierRequest, type RelayCarrierClientFactory } from "./relay-carrier.server";
 import { makeTempDir } from "./temp-dir.test-support";
 
 type State = PluginSettingsState<typeof crossDaemonSettings.schema>;
@@ -33,20 +35,20 @@ const ready = (values: Partial<CrossDaemonSettings>, revision = "r1"): Extract<S
 
 const testDaemonKey = randomBytes(32);
 
-const ostinatoIdentity = { name: "ostinato", serverId: "srv_ostinato", version: "0.22.4" };
-const dschIdentity = { name: "dsch", serverId: "srv_dsch", version: "0.21.5" };
-const dschOfferPayload = Buffer.from(
+const peerAIdentity = { name: "peer-a", serverId: "srv_peer_a", version: "0.22.4" };
+const peerBIdentity = { name: "peer-b", serverId: "srv_peer_b", version: "0.21.5" };
+const peerBOfferPayload = Buffer.from(
   JSON.stringify({
     v: 2,
-    serverId: dschIdentity.serverId,
+    serverId: peerBIdentity.serverId,
     daemonPublicKeyB64: Buffer.alloc(32, 7).toString("base64"),
     relay: { endpoint: "relay.test:443", useTls: true },
   }),
 ).toString("base64url");
-const dschPeer: Peer = {
-  serverId: dschIdentity.serverId,
-  name: dschIdentity.name,
-  link: `https://app.paseo.sh/#offer=${dschOfferPayload}`,
+const peerB: Peer = {
+  serverId: peerBIdentity.serverId,
+  name: peerBIdentity.name,
+  link: `https://app.paseo.sh/#offer=${peerBOfferPayload}`,
   password: "relay-secret-password",
 };
 
@@ -140,7 +142,7 @@ function startPluginInstance(opts: {
     before: (name: string, hook: (input: { request: unknown }) => unknown) => hooks.set(name, hook),
   } as unknown as PluginServerContext;
 
-  const ostinatoOfferPayload = Buffer.from(
+  const peerAOfferPayload = Buffer.from(
     JSON.stringify({
       v: 2,
       serverId: opts.identity.serverId,
@@ -153,7 +155,7 @@ function startPluginInstance(opts: {
     readOwnPeer: async () => ({
       serverId: opts.identity.serverId,
       name: opts.identity.name,
-      link: `https://app.paseo.sh/#offer=${ostinatoOfferPayload}`,
+      link: `https://app.paseo.sh/#offer=${peerAOfferPayload}`,
     }),
     stateDir: Promise.resolve(stateDir),
     daemonSecretKey: Promise.resolve(testDaemonKey),
@@ -212,8 +214,8 @@ function createBridgeClientFactory(
   let closed = false;
   let connected = false;
   const statusListeners = new Set<(status: { status: string }) => void>();
-  const peerVersion = options.peerVersion === undefined ? dschIdentity.version! : options.peerVersion;
-  const peerServerId = options.peerServerId ?? dschIdentity.serverId;
+  const peerVersion = options.peerVersion === undefined ? peerBIdentity.version! : options.peerVersion;
+  const peerServerId = options.peerServerId ?? peerBIdentity.serverId;
 
   const factory: RelayCarrierClientFactory & {
     connectCount: () => number;
@@ -315,28 +317,28 @@ describe("http-tunnel config & security validation (criteria 1, 5, 6)", () => {
         localTunnelConfigSchema.parse({
           version: 1,
           enabled: true,
-          listeners: [{ name: "to", listenHost: badHost, listenPort: 13099, peer: dschIdentity.serverId, target: "to-v5" }],
+          listeners: [{ name: "svc", listenHost: badHost, listenPort: 43199, peer: peerBIdentity.serverId, target: "example-service" }],
         }),
       ).toThrow();
     }
 
     for (const badTarget of [
-      "http://example.com:13001",
-      "http://10.0.0.5:13001",
-      "http://user:pass@127.0.0.1:13001",
-      "http://127.0.0.1:13001/?query=1",
-      "http://127.0.0.1:13001/#frag",
+      "http://example.com:43101",
+      "http://10.0.0.5:43101",
+      "http://user:pass@127.0.0.1:43101",
+      "http://127.0.0.1:43101/?query=1",
+      "http://127.0.0.1:43101/#frag",
     ]) {
       expect(isLoopbackTargetBaseUrl(badTarget)).toBe(false);
     }
 
-    for (const badPath of ["//evil.com/steal", "relative", "/bad\r\nHeader: x", "/bad\\path"]) {
+    for (const badPath of ["//evil.com/steal", "relative", "/bad\r\nHeader: x", "/bad\\path", "/\t/evil.com"]) {
       expect(isValidTunnelRequestPath(badPath)).toBe(false);
-      expect(() => resolveTunnelTargetUrl("http://127.0.0.1:13001", badPath)).toThrow();
+      expect(() => resolveTunnelTargetUrl("http://127.0.0.1:43101", badPath)).toThrow();
     }
-    expect(() => resolveTunnelTargetUrl("http://127.0.0.1:13001/v5", "/../admin")).toThrow();
-    expect(resolveTunnelTargetUrl("http://127.0.0.1:13001", "/api/v1/ops/notes?id=1").href).toBe(
-      "http://127.0.0.1:13001/api/v1/ops/notes?id=1",
+    expect(() => resolveTunnelTargetUrl("http://127.0.0.1:43101/api", "/../admin")).toThrow();
+    expect(resolveTunnelTargetUrl("http://127.0.0.1:43101", "/api/v1/items?id=1").href).toBe(
+      "http://127.0.0.1:43101/api/v1/items?id=1",
     );
   });
 
@@ -356,9 +358,9 @@ describe("http-tunnel config & security validation (criteria 1, 5, 6)", () => {
 });
 
 describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and recovery", () => {
-  it("forwards TO API faithfully incl. Authorization, Mcp-Session-Id, query, status, and >= 4 MiB bodies (criteria 1, 2, 6)", async () => {
+  it("forwards HTTP API faithfully incl. Authorization, Mcp-Session-Id, query, status, and >= 4 MiB bodies (criteria 1, 2, 6)", async () => {
     const target = await startTestHttpTarget((req, res, body) => {
-      if (req.url?.startsWith("/api/v1/ops/echo")) {
+      if (req.url?.startsWith("/api/v1/echo")) {
         res.statusCode = 201;
         res.setHeader("content-type", "application/json");
         res.setHeader("mcp-session-id", req.headers["mcp-session-id"] ?? "");
@@ -384,39 +386,39 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
 
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
         routes: [
           {
-            name: "to-v5",
+            name: "example-service",
             enabled: true,
             targetUrl: target.url,
-            allowedPeers: [ostinatoIdentity.serverId],
+            allowedPeers: [peerAIdentity.serverId],
           },
         ],
       },
     });
-    const bridge = createBridgeClientFactory(dsch);
+    const bridge = createBridgeClientFactory(targetNode);
     startPluginInstance({
-      identity: ostinatoIdentity,
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
+      storedPeers: [peerB],
       clientFactory: bridge,
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
           {
-            name: "to-local",
+            name: "local-service",
             enabled: true,
             listenHost: "127.0.0.1",
             listenPort,
-            peer: dschIdentity.serverId,
-            target: "to-v5",
+            peer: peerBIdentity.serverId,
+            target: "example-service",
           },
         ],
       },
@@ -425,7 +427,7 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
 
     // 4 MiB + 8 KiB request body with Authorization and Mcp-Session-Id.
     const bigReq = Buffer.concat([Buffer.from("HEADER_123456789"), Buffer.alloc(4 * 1024 * 1024 + 8192, 0x7a)]);
-    const postRes = await fetch(`http://127.0.0.1:${listenPort}/api/v1/ops/echo?filter=open`, {
+    const postRes = await fetch(`http://127.0.0.1:${listenPort}/api/v1/echo?filter=open`, {
       method: "POST",
       headers: {
         Authorization: "Bearer slot-007-token",
@@ -439,7 +441,7 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     expect(postRes.headers.get("x-echo-auth")).toBe("Bearer slot-007-token");
     expect(await postRes.json()).toEqual({
       method: "POST",
-      url: "/api/v1/ops/echo?filter=open",
+      url: "/api/v1/echo?filter=open",
       bytes: bigReq.byteLength,
       sample: "HEADER_123456789",
     });
@@ -499,25 +501,25 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
 
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
     startPluginInstance({
-      identity: ostinatoIdentity,
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
-      clientFactory: createBridgeClientFactory(dsch),
+      storedPeers: [peerB],
+      clientFactory: createBridgeClientFactory(targetNode),
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
@@ -564,26 +566,26 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
 
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
-    const bridge = createBridgeClientFactory(dsch) as ReturnType<typeof createBridgeClientFactory> & { connectCount: () => number };
+    const bridge = createBridgeClientFactory(targetNode) as ReturnType<typeof createBridgeClientFactory> & { connectCount: () => number };
     startPluginInstance({
-      identity: ostinatoIdentity,
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
+      storedPeers: [peerB],
       clientFactory: bridge,
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
@@ -596,7 +598,7 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
         const token = `Bearer slot-${String(index + 1).padStart(3, "0")}-secret`;
         const session = `session-${index + 1}`;
         const delay = ((clientCount - index) % 7) * 3;
-        const response = await fetch(`http://127.0.0.1:${listenPort}/api/v1/ops/items_read`, {
+        const response = await fetch(`http://127.0.0.1:${listenPort}/api/v1/items`, {
           method: "POST",
           headers: {
             Authorization: token,
@@ -624,27 +626,27 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     expect(bridge.connectCount() - connectsBefore).toBe(1);
   });
 
-  it("enforces allowlists on DSCH (authorized peer only) and never acts as an open proxy (criterion 1)", async () => {
+  it("enforces allowlists on the forwarder (authorized peer only) and never acts as an open proxy (criterion 1)", async () => {
     const target = await startTestHttpTarget((_req, res) => {
       res.statusCode = 200;
       res.end("ok");
     });
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true, peerAccess: { srv_blocked: { inbound: false } } }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId, "srv_blocked"] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId, "srv_blocked"] }],
       },
     });
 
     // Unlisted peer is rejected 403.
-    const unlisted = await dsch.call("cross-daemon.tunnel-http", {
+    const unlisted = await targetNode.call("cross-daemon.tunnel-http", {
       protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
       requestId: randomUUID(),
       callerServerId: "srv_stranger",
-      target: "to-v5",
+      target: "example-service",
       method: "GET",
       path: "/api/v1/health",
       headers: [],
@@ -655,11 +657,11 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     expect(unlisted).toMatchObject({ kind: "error", status: 403, code: "forbidden" });
 
     // Inbound-blocked peer in cross-daemon settings is also rejected 403.
-    const blocked = await dsch.call("cross-daemon.tunnel-http", {
+    const blocked = await targetNode.call("cross-daemon.tunnel-http", {
       protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
       requestId: randomUUID(),
       callerServerId: "srv_blocked",
-      target: "to-v5",
+      target: "example-service",
       method: "GET",
       path: "/api/v1/health",
       headers: [],
@@ -677,18 +679,18 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
       res.end(JSON.stringify({ ok: true }));
     });
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
 
     let mode: "ok" | "down" | "hang" | "epipe" = "down";
-    const bridge = createBridgeClientFactory(dsch, {
+    const bridge = createBridgeClientFactory(targetNode, {
       overrideInvoke: async (method, _input, next) => {
         if (method === "cross-daemon.tunnel-http") {
           if (mode === "hang") return new Promise(() => {});
@@ -702,21 +704,21 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
 
     startPluginInstance({
-      identity: ostinatoIdentity,
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
+      storedPeers: [peerB],
       clientFactory: bridge,
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
           {
-            name: "to-local",
+            name: "local-service",
             enabled: true,
             listenHost: "127.0.0.1",
             listenPort,
-            peer: dschIdentity.serverId,
-            target: "to-v5",
+            peer: peerBIdentity.serverId,
+            target: "example-service",
             deadlineMs: 250,
             connectTimeoutMs: 150,
           },
@@ -771,36 +773,36 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
       res.end("ok");
     });
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
-    const ostinato = startPluginInstance({
-      identity: ostinatoIdentity,
+    const callerNode = startPluginInstance({
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
       storedPeers: [],
-      clientFactory: createBridgeClientFactory(dsch),
+      clientFactory: createBridgeClientFactory(targetNode),
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
           {
-            name: "to-local",
+            name: "local-service",
             enabled: true,
             listenHost: "127.0.0.1",
             listenPort,
-            peer: dschIdentity.serverId,
-            target: "to-v5",
+            peer: peerBIdentity.serverId,
+            target: "example-service",
           },
         ],
       },
     });
-    await ostinato.call("cross-daemon.set-peers", { peers: [dschPeer], answeredServerIds: [dschPeer.serverId] });
+    await callerNode.call("cross-daemon.set-peers", { peers: [peerB], answeredServerIds: [peerB.serverId] });
     await waitForListener(listenPort);
 
     await fetch(`http://127.0.0.1:${listenPort}/ok`, { headers: { Authorization: `Bearer ${canaryToken}` } });
@@ -808,15 +810,15 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
 
     const allLogs = logMessages.join("\n");
     expect(allLogs).not.toContain(canaryToken);
-    expect(allLogs).not.toContain(dschPeer.password!);
+    expect(allLogs).not.toContain(peerB.password!);
 
-    for (const dir of [dsch.stateDir, ostinato.stateDir]) {
+    for (const dir of [targetNode.stateDir, callerNode.stateDir]) {
       for (const file of readdirSync(dir)) {
         const full = join(dir, file);
         if (!statSync(full).isFile()) continue;
         const content = readFileSync(full, "utf8");
         expect(content).not.toContain(canaryToken);
-        expect(content).not.toContain(dschPeer.password!);
+        expect(content).not.toContain(peerB.password!);
       }
     }
   });
@@ -828,75 +830,75 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
     const portA = await reserveLoopbackPort();
     const portB = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
-    const ostinato = startPluginInstance({
-      identity: ostinatoIdentity,
+    const callerNode = startPluginInstance({
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
-      clientFactory: createBridgeClientFactory(dsch),
+      storedPeers: [peerB],
+      clientFactory: createBridgeClientFactory(targetNode),
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: portA, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: portA, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
     await waitForListener(portA);
 
     // Existing cross-daemon tools continue working normally.
-    await expect(ostinato.callTool("list_daemons", {})).resolves.toEqual({
-      text: JSON.stringify({ daemons: [{ name: "dsch", serverId: "srv_dsch" }] }),
+    await expect(callerNode.callTool("list_daemons", {})).resolves.toEqual({
+      text: JSON.stringify({ daemons: [{ name: "peer-b", serverId: "srv_peer_b" }] }),
     });
 
-    // Reconfigure port (e.g. rehearsal 13099 -> production port) via config file + settings refresh.
-    ostinato.writeTunnelConfig({
+    // Reconfigure port via config file + settings refresh.
+    callerNode.writeTunnelConfig({
       version: 1,
       enabled: true,
       listeners: [
-        { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: dschIdentity.serverId, target: "to-v5" },
+        { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: peerBIdentity.serverId, target: "example-service" },
       ],
     });
-    await ostinato.switchTo(ready({ enabled: true }, "r2"));
+    await callerNode.switchTo(ready({ enabled: true }, "r2"));
     await waitForListener(portB);
     await expectPortClosed(portA);
     expect((await fetch(`http://127.0.0.1:${portB}/health`)).status).toBe(200);
 
     // Off switch via tunnels.json enabled = false removes listener while leaving other cross-daemon tools unchanged.
-    ostinato.writeTunnelConfig({
+    callerNode.writeTunnelConfig({
       version: 1,
       enabled: false,
       listeners: [
-        { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: dschIdentity.serverId, target: "to-v5" },
+        { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: peerBIdentity.serverId, target: "example-service" },
       ],
     });
-    await ostinato.switchTo(ready({ enabled: true }, "r3"));
+    await callerNode.switchTo(ready({ enabled: true }, "r3"));
     await expectPortClosed(portB);
-    await expect(ostinato.callTool("list_daemons", {})).resolves.toEqual({
-      text: JSON.stringify({ daemons: [{ name: "dsch", serverId: "srv_dsch" }] }),
+    await expect(callerNode.callTool("list_daemons", {})).resolves.toEqual({
+      text: JSON.stringify({ daemons: [{ name: "peer-b", serverId: "srv_peer_b" }] }),
     });
 
     // Re-enable tunnels.json, then verify master crossDaemonSettings.enabled = false also removes the listener.
-    ostinato.writeTunnelConfig({
+    callerNode.writeTunnelConfig({
       version: 1,
       enabled: true,
       listeners: [
-        { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: dschIdentity.serverId, target: "to-v5" },
+        { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: portB, peer: peerBIdentity.serverId, target: "example-service" },
       ],
     });
-    await ostinato.switchTo(ready({ enabled: true }, "r4"));
+    await callerNode.switchTo(ready({ enabled: true }, "r4"));
     await waitForListener(portB);
-    await ostinato.switchTo(ready({ enabled: false }, "r5"));
+    await callerNode.switchTo(ready({ enabled: false }, "r5"));
     await expectPortClosed(portB);
-    await expect(ostinato.callTool("list_daemons", {})).resolves.toMatchObject({
+    await expect(callerNode.callTool("list_daemons", {})).resolves.toMatchObject({
       text: expect.stringContaining("No other daemon is reachable"),
     });
   });
@@ -908,26 +910,26 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     });
     const port1 = await reserveLoopbackPort();
     const port2 = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity,
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
-    const ostinato = startPluginInstance({
-      identity: ostinatoIdentity,
+    const callerNode = startPluginInstance({
+      identity: peerAIdentity,
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
-      clientFactory: createBridgeClientFactory(dsch),
+      storedPeers: [peerB],
+      clientFactory: createBridgeClientFactory(targetNode),
       watchTunnelConfig: true,
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: port1, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: port1, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
@@ -935,22 +937,22 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     expect((await fetch(`http://127.0.0.1:${port1}/health`)).status).toBe(200);
 
     // Edit tunnels.json on disk to switch ports without any settings event.
-    ostinato.writeTunnelConfig({
+    callerNode.writeTunnelConfig({
       version: 1,
       enabled: true,
       listeners: [
-        { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: port2, peer: dschIdentity.serverId, target: "to-v5" },
+        { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: port2, peer: peerBIdentity.serverId, target: "example-service" },
       ],
     });
     await waitForListener(port2);
     await expectPortClosed(port1);
 
     // Edit tunnels.json on disk to disable without any settings event.
-    ostinato.writeTunnelConfig({
+    callerNode.writeTunnelConfig({
       version: 1,
       enabled: false,
       listeners: [
-        { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort: port2, peer: dschIdentity.serverId, target: "to-v5" },
+        { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort: port2, peer: peerBIdentity.serverId, target: "example-service" },
       ],
     });
     for (let i = 0; i < 40; i += 1) {
@@ -978,25 +980,25 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
       res.end(JSON.stringify({ ok: true, size: body.byteLength }));
     });
     const listenPort = await reserveLoopbackPort();
-    const dsch = startPluginInstance({
-      identity: dschIdentity, // 0.21.5 (unverified, >= 0.19.1)
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity, // 0.21.5 (unverified, >= 0.19.1)
       initialState: ready({ enabled: true }),
       tunnelConfig: {
         version: 1,
         enabled: true,
-        routes: [{ name: "to-v5", enabled: true, targetUrl: target.url, allowedPeers: [ostinatoIdentity.serverId] }],
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
       },
     });
     startPluginInstance({
-      identity: ostinatoIdentity, // 0.22.4 (unverified, >= 0.19.1)
+      identity: peerAIdentity, // 0.22.4 (unverified, >= 0.19.1)
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
-      clientFactory: createBridgeClientFactory(dsch, { peerVersion: "0.21.5" }),
+      storedPeers: [peerB],
+      clientFactory: createBridgeClientFactory(targetNode, { peerVersion: "0.21.5" }),
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-local", enabled: true, listenHost: "127.0.0.1", listenPort, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "local-service", enabled: true, listenHost: "127.0.0.1", listenPort, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
@@ -1006,7 +1008,7 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     const totalCalls = 60;
     for (let i = 0; i < totalCalls; i += 1) {
       const t0 = performance.now();
-      const res = await fetch(`http://127.0.0.1:${listenPort}/api/v1/ops/items_read`, {
+      const res = await fetch(`http://127.0.0.1:${listenPort}/api/v1/items`, {
         method: "POST",
         headers: { Authorization: "Bearer slot-001", "content-type": "application/json" },
         body: JSON.stringify({ call: i }),
@@ -1029,20 +1031,610 @@ describe("http-tunnel end-to-end forwarding, concurrency, SSE, failure, and reco
     // Peer below minPaseoVersion (0.19.1) is refused fail-closed.
     const oldPort = await reserveLoopbackPort();
     startPluginInstance({
-      identity: { name: "login08", serverId: "srv_login08", version: "0.20.2" },
+      identity: { name: "legacy-peer", serverId: "srv_legacy", version: "0.20.2" },
       initialState: ready({ enabled: true }),
-      storedPeers: [dschPeer],
-      clientFactory: createBridgeClientFactory(dsch, { peerVersion: "0.18.0" }),
+      storedPeers: [peerB],
+      clientFactory: createBridgeClientFactory(targetNode, { peerVersion: "0.18.0" }),
       tunnelConfig: {
         version: 1,
         enabled: true,
         listeners: [
-          { name: "to-old", enabled: true, listenHost: "127.0.0.1", listenPort: oldPort, peer: dschIdentity.serverId, target: "to-v5" },
+          { name: "legacy-service", enabled: true, listenHost: "127.0.0.1", listenPort: oldPort, peer: peerBIdentity.serverId, target: "example-service" },
         ],
       },
     });
     await waitForListener(oldPort);
     const refused = await fetch(`http://127.0.0.1:${oldPort}/api/v1/health`);
     expect(refused.status).toBe(503);
+  });
+});
+
+describe("http-tunnel round-2 hardening and regressions", () => {
+  it("enforces deadlineMs and maxResponseBytes when a non-SSE response promotes to a stream (B1)", async () => {
+    const target = await startTestHttpTarget((req, res) => {
+      if (req.url === "/stall-after-first-byte") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.flushHeaders();
+        setTimeout(() => {
+          if (!res.destroyed) res.write("{");
+        }, 10);
+        // Intentionally never ends.
+        return;
+      }
+      if (req.url === "/oversize-after-promote") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/octet-stream");
+        res.flushHeaders();
+        setTimeout(() => {
+          if (!res.destroyed) res.write("A");
+        }, 10);
+        setTimeout(() => {
+          if (!res.destroyed) res.end(Buffer.alloc(32 * 1024, 0x42));
+        }, 150);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const stateDir = makeTempDir("cd-b1-");
+    const forwarder = createHttpTunnelForwarder({
+      stateDir: Promise.resolve(stateDir),
+      readSwitchedOnSettings: async () => crossDaemonSettings.schema.parse({ enabled: true }),
+      readConfig: () => ({
+        version: 1,
+        enabled: true,
+        listeners: [],
+        routes: [
+          {
+            name: "example-service",
+            enabled: true,
+            targetUrl: target.url,
+            allowedPeers: [peerAIdentity.serverId],
+            deadlineMs: 300,
+            maxRequestBytes: 1024 * 1024,
+            maxResponseBytes: 1024,
+          },
+        ],
+      }),
+      nonSseStreamThresholdMs: 60,
+      streamIdleTimeoutMs: 5000,
+    });
+    stops.push(async () => forwarder.dispose());
+
+    // 1. Stalled non-SSE stream after promotion hits 504 timeout at deadlineMs instead of hanging.
+    const t0 = Date.now();
+    const initial = await forwarder.handleHttp({
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "GET",
+      path: "/stall-after-first-byte",
+      headers: [],
+      bodyBase64: "",
+      deadlineMs: 300,
+      maxResponseBytes: 1024,
+    });
+    expect(initial.kind).toBe("stream");
+    if (initial.kind !== "stream") throw new Error("expected promoted stream");
+
+    const pullResult = await forwarder.handlePull({
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      streamId: initial.streamId,
+      waitMs: 5000,
+    });
+    expect(pullResult).toMatchObject({ kind: "error", status: 504, code: "timeout" });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(forwarder.activeStreamCount()).toBe(0);
+
+    // 2. Oversize non-SSE payload after promotion fails with 502 oversize instead of bypassing maxResponseBytes.
+    const oversizeInitial = await forwarder.handleHttp({
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "GET",
+      path: "/oversize-after-promote",
+      headers: [],
+      bodyBase64: "",
+      deadlineMs: 2000,
+      maxResponseBytes: 1024,
+    });
+    expect(oversizeInitial.kind).toBe("stream");
+    if (oversizeInitial.kind !== "stream") throw new Error("expected promoted stream");
+
+    const oversizePull = await forwarder.handlePull({
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      streamId: oversizeInitial.streamId,
+      waitMs: 2000,
+    });
+    expect(oversizePull).toMatchObject({ kind: "error", status: 502, code: "oversize" });
+    expect(forwarder.activeStreamCount()).toBe(0);
+  });
+
+  it("bounds the listener pull loop by deadlineMs for non-SSE and streamIdleTimeoutMs for SSE (B1)", async () => {
+    const listenPort = await reserveLoopbackPort();
+    let closeCalls = 0;
+    const manager = createHttpTunnelListenerManager({
+      stateDir: Promise.resolve(makeTempDir("cd-b1-listener-")),
+      readSwitchedOnSettings: async () => crossDaemonSettings.schema.parse({ enabled: true }),
+      readPeers: () => [peerB],
+      ownDaemon: async () => peerAIdentity,
+      resolveDaemonVersion: () => peerAIdentity.version!,
+      compatibilityCache: createRelayCompatibilityCache(),
+      hostProbe: () => ({}),
+      watchConfig: false,
+      streamPullWaitMs: 50,
+      streamIdleTimeoutMs: 180,
+      readConfig: () => ({
+        version: 1,
+        enabled: true,
+        listeners: [
+          {
+            name: "local-service",
+            enabled: true,
+            listenHost: "127.0.0.1",
+            listenPort,
+            peer: peerBIdentity.serverId,
+            target: "example-service",
+            deadlineMs: 220,
+            connectTimeoutMs: 500,
+            maxRequestBytes: 1024 * 1024,
+            maxResponseBytes: 1024 * 1024,
+          },
+        ],
+        routes: [],
+      }),
+      clientFactory: {
+        create: () => ({
+          isConnected: true,
+          async connect() {},
+          async close() {},
+          getLastServerInfoMessage: () => ({
+            serverId: peerBIdentity.serverId,
+            version: peerBIdentity.version,
+            features: { plugins: true },
+          }),
+          async invokePluginRpc(_pluginId, method, input) {
+            if (method === "cross-daemon.relay") {
+              const req = input as { requestId: string; payload: { nonce: string } };
+              return {
+                status: "ok",
+                protocolVersion: 1,
+                requestId: req.requestId,
+                payload: {
+                  nonce: req.payload.nonce,
+                  serverId: peerBIdentity.serverId,
+                  protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                  plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                  paseo: peerBIdentity.version,
+                  operations: [RELAY_CARRIER_HELLO_OPERATION],
+                },
+              };
+            }
+            if (method === "cross-daemon.tunnel-http") {
+              const req = input as { requestId: string; path: string };
+              const isSse = req.path === "/sse-silent";
+              return {
+                kind: "stream",
+                requestId: req.requestId,
+                streamId: randomUUID(),
+                status: 200,
+                headers: [["content-type", isSse ? "text/event-stream" : "application/json"]],
+                chunkBase64: Buffer.from(isSse ? "event: start\ndata: 1\n\n" : "{").toString("base64"),
+                done: false,
+              };
+            }
+            if (method === "cross-daemon.tunnel-http-pull") {
+              const req = input as { requestId: string; waitMs: number };
+              await new Promise((r) => setTimeout(r, Math.min(req.waitMs, 40)));
+              return { kind: "chunk", requestId: req.requestId, chunkBase64: "", done: false };
+            }
+            if (method === "cross-daemon.tunnel-http-close") {
+              closeCalls += 1;
+              return { closed: true };
+            }
+            throw new Error(`unexpected RPC ${method}`);
+          },
+        }),
+      },
+    });
+    stops.push(() => manager.dispose());
+    await manager.reconcile();
+    await waitForListener(listenPort);
+
+    const t0 = Date.now();
+    await expect(
+      fetch(`http://127.0.0.1:${listenPort}/non-sse-infinite`).then((r) => r.text()),
+    ).rejects.toThrow();
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(closeCalls).toBeGreaterThanOrEqual(1);
+
+    const sseStart = Date.now();
+    await expect(
+      fetch(`http://127.0.0.1:${listenPort}/sse-silent`).then((r) => r.text()),
+    ).rejects.toThrow();
+    expect(Date.now() - sseStart).toBeLessThan(1000);
+  });
+
+  it("handles prototype-key headers safely and isolates invalid header errors without evicting shared connections (B2, N5)", async () => {
+    const target = await startTestHttpTarget(async (req, res) => {
+      if (req.url === "/slow") {
+        await new Promise((r) => setTimeout(r, 400));
+        if (!res.destroyed) {
+          res.statusCode = 200;
+          res.end("late");
+        }
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          toStringHeader: req.headers.tostring ?? null,
+          constructorHeader: req.headers.constructor ?? null,
+          valueOfHeader: req.headers.valueof ?? null,
+        }),
+      );
+    });
+    const listenPort = await reserveLoopbackPort();
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
+      initialState: ready({ enabled: true }),
+      tunnelConfig: {
+        version: 1,
+        enabled: true,
+        routes: [
+          {
+            name: "example-service",
+            enabled: true,
+            targetUrl: target.url,
+            allowedPeers: [peerAIdentity.serverId],
+            deadlineMs: 180,
+          },
+        ],
+      },
+    });
+    const bridge = createBridgeClientFactory(targetNode) as ReturnType<typeof createBridgeClientFactory> & { connectCount: () => number };
+    startPluginInstance({
+      identity: peerAIdentity,
+      initialState: ready({ enabled: true }),
+      storedPeers: [peerB],
+      clientFactory: bridge,
+      tunnelConfig: {
+        version: 1,
+        enabled: true,
+        listeners: [
+          {
+            name: "local-service",
+            enabled: true,
+            listenHost: "127.0.0.1",
+            listenPort,
+            peer: peerBIdentity.serverId,
+            target: "example-service",
+            deadlineMs: 180,
+          },
+        ],
+      },
+    });
+    await waitForListener(listenPort);
+
+    // 1. Prototype-named headers must not pull Object.prototype methods onto outgoing wire headers.
+    const protoRes = await fetch(`http://127.0.0.1:${listenPort}/proto`, {
+      headers: {
+        toString: "alpha",
+        constructor: "beta",
+        valueOf: "gamma",
+      },
+    });
+    expect(protoRes.status).toBe(200);
+    expect(await protoRes.json()).toEqual({
+      toStringHeader: "alpha",
+      constructorHeader: "beta",
+      valueOfHeader: "gamma",
+    });
+
+    // 2. Invalid headers in direct RPC return 400 malformed instead of throwing and evicting shared connection.
+    const invalidTokenReply = await targetNode.call("cross-daemon.tunnel-http", {
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "GET",
+      path: "/api/v1/health",
+      headers: [["Bad Header", "1"]],
+      bodyBase64: "",
+      deadlineMs: 1000,
+      maxResponseBytes: 1024,
+    });
+    expect(invalidTokenReply).toMatchObject({ kind: "error", status: 400, code: "malformed" });
+
+    const invalidCharReply = await targetNode.call("cross-daemon.tunnel-http", {
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "GET",
+      path: "/api/v1/health",
+      headers: [["X-Test", "val\u0100"]],
+      bodyBase64: "",
+      deadlineMs: 1000,
+      maxResponseBytes: 1024,
+    });
+    expect(invalidCharReply).toMatchObject({ kind: "error", status: 400, code: "malformed" });
+
+    // 3. Single upstream timeout returns 504 without evicting the shared peer connection (N5).
+    const connectsBefore = bridge.connectCount();
+    const slowRes = await fetch(`http://127.0.0.1:${listenPort}/slow`);
+    expect(slowRes.status).toBe(504);
+    const fastRes = await fetch(`http://127.0.0.1:${listenPort}/fast`);
+    expect(fastRes.status).toBe(200);
+    expect(bridge.connectCount()).toBe(connectsBefore);
+  });
+
+  it("evicts idle dropped connections proactively via real createHostDaemonClient connection state (N6)", async () => {
+    const target = await startTestHttpTarget((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    });
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
+      initialState: ready({ enabled: true }),
+      tunnelConfig: {
+        version: 1,
+        enabled: true,
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
+      },
+    });
+
+    type Status = { status: string };
+    let createdCount = 0;
+    let activeInstance: { drop: () => void } | null = null;
+    const mockDaemonClientLoader = async () => {
+      class RealisticDaemonClient {
+        private state: Status = { status: "idle" };
+        private readonly listeners = new Set<(s: Status) => void>();
+        get isConnected() {
+          return this.state.status === "connected";
+        }
+        subscribeConnectionStatus(listener: (s: Status) => void) {
+          this.listeners.add(listener);
+          listener(this.state);
+          return () => this.listeners.delete(listener);
+        }
+        private setState(next: Status) {
+          this.state = next;
+          for (const l of this.listeners) l(next);
+        }
+        async connect() {
+          createdCount += 1;
+          activeInstance = {
+            drop: () => this.setState({ status: "disconnected" }),
+          };
+          this.setState({ status: "connecting" });
+          await new Promise((r) => setTimeout(r, 25));
+          this.setState({ status: "connected" });
+        }
+        async close() {
+          this.setState({ status: "disposed" });
+        }
+        getLastServerInfoMessage() {
+          return { serverId: peerBIdentity.serverId, version: peerBIdentity.version, features: { plugins: true } };
+        }
+        async invokePluginRpc(_pluginId: string, method: string, input: unknown) {
+          if (!this.isConnected) {
+            throw new Error("Daemon connection lost");
+          }
+          if (
+            method === "cross-daemon.relay" &&
+            typeof input === "object" &&
+            input !== null &&
+            Reflect.get(input, "operation") === RELAY_CARRIER_HELLO_OPERATION
+          ) {
+            return handleRelayCarrierRequest(input, (req) => {
+              const parsed = relayCarrierHelloRequestSchema.parse(req.payload);
+              return {
+                nonce: parsed.nonce,
+                serverId: peerBIdentity.serverId,
+                protocol: RELAY_CARRIER_PROTOCOL_RANGE,
+                plugin: CROSS_DAEMON_PLUGIN_VERSION,
+                paseo: peerBIdentity.version!,
+                operations: [RELAY_CARRIER_HELLO_OPERATION],
+              };
+            });
+          }
+          return targetNode.call(method, input);
+        }
+      }
+      return { DaemonClient: RealisticDaemonClient } as never;
+    };
+
+    const listenPort = await reserveLoopbackPort();
+    const manager = createHttpTunnelListenerManager({
+      stateDir: Promise.resolve(makeTempDir("cd-n6-")),
+      readSwitchedOnSettings: async () => crossDaemonSettings.schema.parse({ enabled: true }),
+      readPeers: () => [peerB],
+      ownDaemon: async () => peerAIdentity,
+      resolveDaemonVersion: () => peerAIdentity.version!,
+      compatibilityCache: createRelayCompatibilityCache(),
+      hostProbe: () => ({}),
+      watchConfig: false,
+      readConfig: () => ({
+        version: 1,
+        enabled: true,
+        listeners: [
+          {
+            name: "local-service",
+            enabled: true,
+            listenHost: "127.0.0.1",
+            listenPort,
+            peer: peerBIdentity.serverId,
+            target: "example-service",
+            deadlineMs: 2000,
+            connectTimeoutMs: 1000,
+            maxRequestBytes: 1024 * 1024,
+            maxResponseBytes: 1024 * 1024,
+          },
+        ],
+        routes: [],
+      }),
+      clientFactory: {
+        create: (cfg) => createHostDaemonClient(cfg, mockDaemonClientLoader),
+      },
+    });
+    stops.push(() => manager.dispose());
+    await manager.reconcile();
+    await waitForListener(listenPort);
+
+    // Concurrent requests during async connect() share one connection (must not evict while connecting).
+    const [r1, r2] = await Promise.all([
+      fetch(`http://127.0.0.1:${listenPort}/one`),
+      fetch(`http://127.0.0.1:${listenPort}/two`),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(createdCount).toBe(1);
+    expect(manager.poolSize()).toBe(1);
+
+    // Simulate idle connection drop: pool entry must be evicted proactively before next request.
+    activeInstance!.drop();
+    expect(manager.poolSize()).toBe(0);
+
+    // Very next request reconnects immediately and succeeds 200 on first try (no 502).
+    const r3 = await fetch(`http://127.0.0.1:${listenPort}/after-drop`);
+    expect(r3.status).toBe(200);
+    expect(createdCount).toBe(2);
+    expect(manager.poolSize()).toBe(1);
+  });
+
+  it("rejects unconfigured or outbound-blocked peers at the listener with 503 and evicts blocked pool entries", async () => {
+    const target = await startTestHttpTarget((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    });
+    const listenPort = await reserveLoopbackPort();
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
+      initialState: ready({ enabled: true }),
+      tunnelConfig: {
+        version: 1,
+        enabled: true,
+        routes: [{ name: "example-service", enabled: true, targetUrl: target.url, allowedPeers: [peerAIdentity.serverId] }],
+      },
+    });
+
+    let peersList: Peer[] = [];
+    let settings = crossDaemonSettings.schema.parse({ enabled: true });
+    const manager = createHttpTunnelListenerManager({
+      stateDir: Promise.resolve(makeTempDir("cd-outbound-503-")),
+      readSwitchedOnSettings: async () => settings,
+      readPeers: () => peersList,
+      ownDaemon: async () => peerAIdentity,
+      resolveDaemonVersion: () => peerAIdentity.version!,
+      compatibilityCache: createRelayCompatibilityCache(),
+      hostProbe: () => ({}),
+      watchConfig: false,
+      clientFactory: createBridgeClientFactory(targetNode),
+      readConfig: () => ({
+        version: 1,
+        enabled: true,
+        listeners: [
+          {
+            name: "local-service",
+            enabled: true,
+            listenHost: "127.0.0.1",
+            listenPort,
+            peer: peerBIdentity.serverId,
+            target: "example-service",
+            deadlineMs: 2000,
+            connectTimeoutMs: 1000,
+            maxRequestBytes: 1024 * 1024,
+            maxResponseBytes: 1024 * 1024,
+          },
+        ],
+        routes: [],
+      }),
+    });
+    stops.push(() => manager.dispose());
+    await manager.reconcile();
+    await waitForListener(listenPort);
+
+    // 1. Unconfigured peer returns 503.
+    const missingRes = await fetch(`http://127.0.0.1:${listenPort}/health`);
+    expect(missingRes.status).toBe(503);
+
+    // 2. Configured and allowed peer succeeds 200 and populates pool.
+    peersList = [peerB];
+    const okRes = await fetch(`http://127.0.0.1:${listenPort}/health`);
+    expect(okRes.status).toBe(200);
+    expect(manager.poolSize()).toBe(1);
+
+    // 3. Outbound-blocked peer returns 503 and reconcile evicts its pooled connection.
+    settings = crossDaemonSettings.schema.parse({
+      enabled: true,
+      peerAccess: { [peerB.serverId]: { outbound: false } },
+    });
+    await manager.reconcile();
+    expect(manager.poolSize()).toBe(0);
+    const blockedRes = await fetch(`http://127.0.0.1:${listenPort}/health`);
+    expect(blockedRes.status).toBe(503);
+  });
+
+  it("rejects CONNECT method and oversize base64 payloads cleanly (N7)", async () => {
+    const target = await startTestHttpTarget((_req, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    });
+    const targetNode = startPluginInstance({
+      identity: peerBIdentity,
+      initialState: ready({ enabled: true }),
+      tunnelConfig: {
+        version: 1,
+        enabled: true,
+        routes: [
+          {
+            name: "example-service",
+            enabled: true,
+            targetUrl: target.url,
+            allowedPeers: [peerAIdentity.serverId],
+            maxRequestBytes: 16,
+          },
+        ],
+      },
+    });
+
+    const connectReply = await targetNode.call("cross-daemon.tunnel-http", {
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "CONNECT",
+      path: "/api/v1/health",
+      headers: [],
+      bodyBase64: "",
+      deadlineMs: 1000,
+      maxResponseBytes: 1024,
+    });
+    expect(connectReply).toMatchObject({ kind: "error", status: 400, code: "malformed" });
+
+    const oversizeReply = await targetNode.call("cross-daemon.tunnel-http", {
+      protocolVersion: HTTP_TUNNEL_PROTOCOL_VERSION,
+      requestId: randomUUID(),
+      callerServerId: peerAIdentity.serverId,
+      target: "example-service",
+      method: "POST",
+      path: "/api/v1/items",
+      headers: [],
+      bodyBase64: Buffer.alloc(32, 0x61).toString("base64"),
+      deadlineMs: 1000,
+      maxResponseBytes: 1024,
+    });
+    expect(oversizeReply).toMatchObject({ kind: "error", status: 413, code: "oversize" });
   });
 });

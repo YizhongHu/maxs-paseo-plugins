@@ -625,7 +625,12 @@ per-agent `Authorization` bearer tokens and `Mcp-Session-Id`) over the Paseo rel
   addresses such as `0.0.0.0` are rejected). Each route on the receiving daemon only accepts
   loopback `targetUrl`s without query/fragment, resolves paths without authority changes or prefix
   escapes, and forwards only when `callerServerId` is in `allowedPeers` and inbound-allowed by
-  `peerAccess`.
+  `peerAccess`. Because `@getpaseo/plugin`'s `PluginHandlerContext` does not expose an
+  authenticated caller identity, `callerServerId` is self-asserted in the RPC input; the
+  cross-daemon pairing link and relay password possession remain the transport trust boundary.
+- **Deadlines**: Single non-streamed RPC calls are subject to `@getpaseo/client`'s 60 s
+  `invokePluginRpc` ceiling; streamed responses (promoted after the initial threshold) can span
+  multiple pull RPCs up to the 120 s `deadlineMs` schema maximum.
 - **Off switch**: Setting `"enabled": false` in `tunnels.json` (or switching `cross-daemon` off in
   settings) immediately closes active tunnel listeners and refuses forwarding without affecting other
   `cross-daemon` tools or relay targets. When `tunnels.json` is absent, no listeners or tunnel

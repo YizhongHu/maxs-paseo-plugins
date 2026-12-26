@@ -7,6 +7,8 @@ export const HTTP_TUNNEL_PROTOCOL_VERSION = 1 as const;
 export const HTTP_TUNNEL_MAX_LISTENERS = 16;
 export const HTTP_TUNNEL_MAX_ROUTES = 16;
 export const HTTP_TUNNEL_DEFAULT_DEADLINE_MS = 60_000;
+// Streaming responses can span multiple pull RPCs up to 120 s; single non-promoted RPCs are
+// bounded by @getpaseo/client's 60 s DEFAULT_SESSION_RPC_TIMEOUT_MS.
 export const HTTP_TUNNEL_MAX_DEADLINE_MS = 120_000;
 export const HTTP_TUNNEL_DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 // Eight MiB accommodates >= 4 MiB HTTP payloads comfortably below the 32 MiB relay frame ceiling.
@@ -35,7 +37,7 @@ export function isLoopbackTargetBaseUrl(value: string): boolean {
 
 export function isValidTunnelRequestPath(path: string): boolean {
   if (!path.startsWith("/") || path.startsWith("//")) return false;
-  return !/[\r\n\0\\]/.test(path);
+  return !/[\x00-\x1f\x7f\\]/.test(path);
 }
 
 export const tunnelListenerConfigSchema = z.object({
@@ -94,9 +96,12 @@ export const localTunnelConfigSchema = z.object({
 });
 export type LocalTunnelConfig = z.output<typeof localTunnelConfigSchema>;
 
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const INVALID_HEADER_VALUE_RE = /[^\t\x20-\x7e\x80-\xff]/;
+
 export const httpHeaderPairSchema = z.tuple([
-  z.string().min(1).max(256).refine((name) => !/[\r\n\0:]/.test(name), "invalid header name"),
-  z.string().max(65_536).refine((value) => !/[\r\n\0]/.test(value), "invalid header value"),
+  z.string().min(1).max(256).refine((name) => VALID_HEADER_NAME_RE.test(name), "invalid header name"),
+  z.string().max(65_536).refine((value) => !INVALID_HEADER_VALUE_RE.test(value), "invalid header value"),
 ]);
 export type HttpHeaderPair = z.infer<typeof httpHeaderPairSchema>;
 
@@ -121,7 +126,7 @@ export const tunnelHttpInputSchema = z.object({
   requestId: uuidSchema,
   callerServerId: remoteTargetPeerNameSchema,
   target: tunnelNameSchema,
-  method: z.string().min(1).max(16).regex(/^[A-Z]+$/),
+  method: z.string().min(1).max(16).regex(/^[A-Z]+$/).refine((m) => m !== "CONNECT", "CONNECT method is not supported"),
   path: z.string().min(1).max(8192).refine(isValidTunnelRequestPath, "invalid tunnel request path"),
   headers: z.array(httpHeaderPairSchema).max(256),
   bodyBase64: base64Schema,
