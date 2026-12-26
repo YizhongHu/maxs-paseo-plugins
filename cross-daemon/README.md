@@ -312,7 +312,7 @@ and routing are unchanged.
 | `list_workspaces(daemon)` | That daemon's workspaces. |
 | `list_agents(daemon)` | That daemon's agents, with status and folder. |
 | `get_agent_activity(daemon, agentId, tail)` | An agent's recent activity. |
-| `send_agent_prompt(daemon, agentId, prompt, activeTurnBehavior?, notifyOnFinish)` | Sends a message (`queue`, `steer`, or `interrupt`); see below. |
+| `send_agent_prompt(daemon, agentId, prompt, activeTurnBehavior, notifyOnFinish)` | Sends a message with required `activeTurnBehavior` (`queue`, `steer`, or `interrupt`); see below. |
 | `create_agent(daemon, cwd, prompt, mode, provider?, title?, notifyOnFinish)` | Starts a new agent; see below. |
 | `archive_agent(daemon, agentId)` | Archives an agent that `create_agent` started, and the workspace it made for it. |
 
@@ -357,19 +357,27 @@ they give an agent its workspace's folder.
 
 ## Sending messages (`queue`, `steer`, and `interrupt`)
 
-`send_agent_prompt` supports three `activeTurnBehavior` tiers matching `paseo send --behavior`:
+`send_agent_prompt` requires `activeTurnBehavior` (there is no default; omitting it is refused with
+an error naming `"queue"`, `"steer"`, and `"interrupt"`). Before sending, decide whether the message
+is needed at all, put its urgency tag on the first line, and pass the matching tier (delivery mirrors
+`paseo send --behavior`):
 
-- **`"queue"` (default):** Never interrupts a working agent. If the agent is idle, the message goes at
-  once with `paseo send --behavior queue`. If it is working (or earlier messages are waiting), the
+- **`"queue"` (`[routine]`):** Never interrupts a working agent. Use for reports, ready PRs,
+  completion, non-blocking questions, and batch FYIs. If the agent is idle, the message goes at once
+  with `paseo send --behavior queue`. If it is working (or earlier messages are waiting), the
   message is buffered in the plugin's local queue and delivered in order every 15 seconds once the
-  agent becomes idle. The queue survives a restart.
-- **`"steer"`:** Joins the target agent's running turn (or waits until the turn ends if the remote
-  agent's provider cannot steer, because agent-originated sends pass `PASEO_AGENT_ID`). Any earlier
-  locally queued messages for that agent are flushed into the remote daemon's queue ahead of it in
-  order. Requires the peer daemon to be reachable immediately (never held offline).
-- **`"interrupt"`:** Cancels the target agent's running turn and starts a new turn with this message,
-  carrying any earlier locally queued messages for that agent ahead of it in order. Requires the peer
-  daemon to be reachable immediately (never held offline).
+  agent becomes idle. The queue survives a restart; entries already persisted in `queue.json`
+  without a tier continue to deliver as `"queue"`.
+- **`"steer"` (`[urgent]`):** Joins the target agent's running turn (or waits until the turn ends if
+  the remote agent's provider cannot steer, because agent-originated sends pass `PASEO_AGENT_ID`).
+  Use only when waiting costs real time or resources; an unread steer is lost if the turn stops, so
+  follow up if it is not acknowledged. Any earlier locally queued messages for that agent are
+  flushed into the remote daemon's queue ahead of it in order. Requires the peer daemon to be
+  reachable immediately (never held offline).
+- **`"interrupt"` (`[stop]`):** Cancels the target agent's running turn and starts a new turn with
+  this message, carrying any earlier locally queued messages for that agent ahead of it in order.
+  Use only to stop harmful or irreversible action. Requires the peer daemon to be reachable
+  immediately (never held offline).
 - Each message says which agent and daemon sent it and how to reply. The app shows a received
   message, finish notice or not-delivered notice as a compact row; a message or finish notice
   expands to its text. Calls to `send_agent_prompt`, `create_agent` and `archive_agent` show as

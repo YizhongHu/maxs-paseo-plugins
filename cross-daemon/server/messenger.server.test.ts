@@ -79,7 +79,7 @@ function setup(options: { now?: () => number } = {}) {
   const watches = createWatchList(dir);
   const messenger = createMessenger({ queue, watches, readPeers: () => [mac], cli: daemons.cli, now: options.now });
   const send = (agentRef: string, callerAgentId: string | null = "caller-1") =>
-    messenger.send({ peer: mac, agentRef, text: "hello", callerAgentId, notifyOnFinish: false });
+    messenger.send({ peer: mac, agentRef, text: "hello", callerAgentId, notifyOnFinish: false, activeTurnBehavior: "queue" });
   const noticesTo = (id: string) => daemons.sends.filter((entry) => entry.where === "local" && entry.agentId === id);
   return { ...daemons, dir, queue, watches, messenger, send, noticesTo };
 }
@@ -171,7 +171,7 @@ describe("finish watches", () => {
     const t = setup({ now: () => now });
     t.put("mac", FULL_ID, "idle");
     t.put("local", "caller-1", "idle");
-    await t.messenger.send({ peer: mac, agentRef: FULL_ID, text: "hello", callerAgentId: "caller-1", notifyOnFinish: true });
+    await t.messenger.send({ peer: mac, agentRef: FULL_ID, text: "hello", callerAgentId: "caller-1", notifyOnFinish: true, activeTurnBehavior: "queue" });
     now += 25 * 60 * 60 * 1000;
     await t.messenger.runRound();
     await t.messenger.runRound();
@@ -237,6 +237,7 @@ describe("sends that may have gone through", () => {
       text: "first queued",
       callerAgentId: "caller-1",
       notifyOnFinish: false,
+      activeTurnBehavior: "queue",
     });
     expect(t.queue.list()).toHaveLength(1);
 
@@ -259,6 +260,45 @@ describe("sends that may have gone through", () => {
       ["first queued", "queue"],
       ["second steer", "steer"],
     ]);
+  });
+  it("rejects send requests missing activeTurnBehavior at runtime with no silent default", async () => {
+    const t = setup();
+    t.put("mac", FULL_ID, "idle");
+    await expect(
+      t.messenger.send({
+        peer: mac,
+        agentRef: FULL_ID,
+        text: "hello",
+        callerAgentId: "caller-1",
+        notifyOnFinish: false,
+      } as unknown as Parameters<typeof t.messenger.send>[0]),
+    ).rejects.toThrow(/activeTurnBehavior is required.*"queue".*"steer".*"interrupt"/);
+    expect(t.sends).toEqual([]);
+  });
+
+  it("delivers pre-existing persisted queue.json entries without a tier as queue", async () => {
+    const t = setup();
+    t.put("mac", FULL_ID, "idle");
+    writeFileSync(
+      join(t.dir, "queue.json"),
+      JSON.stringify([
+        {
+          id: "legacy-1",
+          peerServerId: mac.serverId,
+          agentId: FULL_ID,
+          text: "persisted before tier field",
+          callerAgentId: "caller-1",
+          notifyOnFinish: false,
+          inFlight: false,
+          queuedAt: new Date().toISOString(),
+        },
+      ]),
+    );
+    await t.messenger.runRound();
+    expect(t.queue.list()).toEqual([]);
+    const macSends = t.sends.filter((entry) => entry.where === "mac");
+    expect(macSends).toHaveLength(1);
+    expect(macSends[0]).toMatchObject({ text: "persisted before tier field", behavior: "queue", sourceAgentId: "caller-1" });
   });
 });
 
