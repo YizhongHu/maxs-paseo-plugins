@@ -21,7 +21,7 @@ interface FakeAgent {
 // slow down a command.
 function fakeDaemons() {
   const agents = new Map<string, FakeAgent>();
-  const sends: { where: string; agentId: string; text: string }[] = [];
+  const sends: { where: string; agentId: string; text: string; behavior?: string; sourceAgentId?: string | null }[] = [];
   let sendFailure: Error | null = null;
   let inspectDelayMs = 0;
   const inspectDelays: number[] = [];
@@ -31,7 +31,7 @@ function fakeDaemons() {
     if (matches.length > 1) throw new Error(`Agent identifier ${ref} is ambiguous`);
     return matches[0].slice(where.length + 1);
   };
-  const handle = async (where: string, args: readonly string[], promptText?: string) => {
+  const handle = async (where: string, args: readonly string[], options?: { promptText?: string; sourceAgentId?: string | null }) => {
     const [command, ref] = args;
     const id = resolve(where, ref);
     const agent = agents.get(`${where}/${id}`)!;
@@ -43,7 +43,9 @@ function fakeDaemons() {
     }
     if (command === "send") {
       if (sendFailure) throw sendFailure;
-      sends.push({ where, agentId: id, text: promptText ?? "" });
+      const behaviorIdx = args.indexOf("--behavior");
+      const behavior = behaviorIdx >= 0 ? args[behaviorIdx + 1] : undefined;
+      sends.push({ where, agentId: id, text: options?.promptText ?? "", behavior, sourceAgentId: options?.sourceAgentId });
       Object.assign(agent, { status: "running", updatedAt: new Date().toISOString() });
       return "{}";
     }
@@ -51,8 +53,8 @@ function fakeDaemons() {
     throw new Error(`unexpected command ${command}`);
   };
   const cli: PaseoCli = {
-    run: (_link, args, options) => handle("mac", args, options?.promptText),
-    runLocal: (args, options) => handle("local", args, options?.promptText),
+    run: (_link, args, options) => handle("mac", args, options),
+    runLocal: (args, options) => handle("local", args, options),
   };
   return {
     cli,
@@ -175,6 +177,32 @@ describe("finish watches", () => {
     await t.messenger.runRound();
     expect(t.watches.list()).toEqual([]);
     expect(t.noticesTo("caller-1")[0].text).toContain("did not see agent");
+    expect(t.noticesTo("caller-1")[0].behavior).toBe("queue");
+    expect(t.noticesTo("caller-1")[0].sourceAgentId).toBeNull();
+  });
+
+  it("marks finish watches sawBusy=true when steering or interrupting an already-running agent", async () => {
+    const t = setup();
+    t.put("mac", FULL_ID, "running");
+    t.put("local", "caller-1", "idle");
+    const outcome = await t.messenger.send({
+      peer: mac,
+      agentRef: FULL_ID,
+      text: "urgent steer",
+      callerAgentId: "caller-1",
+      notifyOnFinish: true,
+      activeTurnBehavior: "steer",
+    });
+    expect(outcome.kind).toBe("steered");
+    expect(t.watches.list()).toHaveLength(1);
+    expect(t.watches.list()[0].sawBusy).toBe(true);
+
+    t.setStatus("mac", FULL_ID, "idle");
+    await t.messenger.runRound();
+    await t.messenger.runRound();
+    expect(t.watches.list()).toEqual([]);
+    expect(t.noticesTo("caller-1")).toHaveLength(1);
+    expect(t.noticesTo("caller-1")[0].text).toContain("finished the task you sent it");
   });
 });
 
@@ -199,6 +227,38 @@ describe("sends that may have gone through", () => {
     t.put("mac", FULL_ID, "idle");
     t.failSends(new Error("paseo timed out after 90 s"));
     await expect(t.send(FULL_ID)).rejects.toThrow("may have been delivered");
+  });
+  it("does not deliver a queued message twice if steer flushes it while a delivery round is waiting on the lock", async () => {
+    const t = setup();
+    t.put("mac", FULL_ID, "running");
+    await t.messenger.send({
+      peer: mac,
+      agentRef: FULL_ID,
+      text: "first queued",
+      callerAgentId: "caller-1",
+      notifyOnFinish: false,
+    });
+    expect(t.queue.list()).toHaveLength(1);
+
+    t.setStatus("mac", FULL_ID, "idle");
+    const [steerOutcome] = await Promise.all([
+      t.messenger.send({
+        peer: mac,
+        agentRef: FULL_ID,
+        text: "second steer",
+        callerAgentId: "caller-1",
+        notifyOnFinish: false,
+        activeTurnBehavior: "steer",
+      }),
+      t.messenger.runRound(),
+    ]);
+    expect(["sent", "steered"]).toContain(steerOutcome.kind);
+    expect(t.queue.list()).toEqual([]);
+    const macSends = t.sends.filter((entry) => entry.where === "mac");
+    expect(macSends.map((entry) => [entry.text, entry.behavior])).toEqual([
+      ["first queued", "queue"],
+      ["second steer", "steer"],
+    ]);
   });
 });
 

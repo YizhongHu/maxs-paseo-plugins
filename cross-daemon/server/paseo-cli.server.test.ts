@@ -83,4 +83,19 @@ describe("prompts passed through a file", () => {
     const error = await cli.run(peer, ["send", "a1"], { promptText: "hi" }).catch((failure: Error) => failure);
     expect(existsSync(String(error instanceof Error ? error.message : ""))).toBe(false);
   });
+
+  it("sets PASEO_AGENT_ID when sourceAgentId is given and clears ambient PASEO_AGENT_ID otherwise", async () => {
+    const saved = process.env.PASEO_AGENT_ID;
+    process.env.PASEO_AGENT_ID = "ambient-daemon-agent";
+    try {
+      const cli = fakePaseo("process.stdout.write(String(process.env.PASEO_AGENT_ID));");
+      expect(await cli.run(peer, ["send", "a1"], { sourceAgentId: "caller-1" })).toBe("caller-1");
+      expect(await cli.run(peer, ["send", "a1"], { sourceAgentId: null })).toBe("undefined");
+      expect(await cli.runLocal(["send", "a1"], { sourceAgentId: null })).toBe("undefined");
+      expect(await cli.runLocal(["send", "a1"], { sourceAgentId: "caller-2" })).toBe("caller-2");
+    } finally {
+      if (saved === undefined) delete process.env.PASEO_AGENT_ID;
+      else process.env.PASEO_AGENT_ID = saved;
+    }
+  });
 });

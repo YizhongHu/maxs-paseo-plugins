@@ -511,7 +511,7 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
 
     const statusFile = join(s.stateDir, "relay-status.json");
     const okStatus = {
-      local: { paseo: "0.20.2", plugin: "0.11.0-relay.10", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
+      local: { paseo: "0.20.2", plugin: "0.11.0-relay.11", probe: "ok", checkedAt: "2026-12-08T00:00:00.000Z" },
       previousPaseo: "0.19.1",
       peers: {
         srv_ok: { name: "ok-peer", paseo: "0.19.1", result: "pass", protocol: { min: 1, max: 1 }, checkedAt: "2026-12-08T00:00:00.000Z" },
@@ -546,7 +546,7 @@ describe("shipped target registration command", { timeout: 30_000 }, () => {
     expect(JSON.parse(failedPeer.stdout)).toEqual(peerFail);
 
     const probeFail = {
-      local: { paseo: "0.18.0", plugin: "0.11.0-relay.10", probe: "fail", reason: "older than minimum", checkedAt: "2026-12-08T00:00:00.000Z" },
+      local: { paseo: "0.18.0", plugin: "0.11.0-relay.11", probe: "fail", reason: "older than minimum", checkedAt: "2026-12-08T00:00:00.000Z" },
       previousPaseo: null,
       peers: {},
     };

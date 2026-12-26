@@ -16,7 +16,7 @@ const watchSchema = z.object({
 });
 export type Watch = z.infer<typeof watchSchema>;
 type NewWatch = Pick<Watch, "peerServerId" | "agentId" | "callerAgentId"> &
-  ({ updatedAtBeforeSend: string } | { updatedAtBeforeSend: null; sawBusy: true });
+  ({ updatedAtBeforeSend: string; sawBusy?: boolean } | { updatedAtBeforeSend: null; sawBusy: true });
 
 // Agents on other daemons whose sender asked to be told when they finish.
 export function createWatchList(stateDir: string) {

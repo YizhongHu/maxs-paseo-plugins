@@ -83,6 +83,18 @@ describe("transformToolCall", () => {
     });
   });
 
+  it("labels steer and interrupt sends distinctly in timeline rows", () => {
+    expect(
+      callRow("mcp__cross-daemon__send_agent_prompt", { status: "completed" }, { ...send, activeTurnBehavior: "steer" }, { output: "Sent steer." }),
+    ).toMatchObject({ title: "Steer agent 1a2b3c4d on tower", body: "Run the tests" });
+    expect(
+      callRow("mcp__cross-daemon__send_agent_prompt", { status: "completed" }, { ...send, activeTurnBehavior: "interrupt" }, { output: "Interrupted." }),
+    ).toMatchObject({ title: "Interrupt agent 1a2b3c4d on tower", body: "Run the tests" });
+    expect(
+      callRow("mcp__cross-daemon__send_agent_prompt", { status: "completed" }, { ...send, activeTurnBehavior: "queue" }, { output: "Queued." }),
+    ).toMatchObject({ title: "Message to agent 1a2b3c4d on tower", body: "Run the tests" });
+  });
+
   it("shows a completed Codex create with its working directory and result text", () => {
     const output = { content: [{ type: "text", text: "Started agent abc." }] };
     expect(callRow("cross-daemon.create_agent", { status: "completed" }, { daemon: "tower", cwd: "/work/app", prompt: "Go" }, output)).toStrictEqual({

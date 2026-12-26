@@ -15,7 +15,9 @@ const self = { name: "tower", serverId: "srv_tower" };
 
 // A fake remote daemon: agents with a status, and a record of the prompts `paseo send` delivered.
 function fakeRemote(statuses: Record<string, string | Error>) {
-  const delivered: { agentId: string; text: string }[] = [];
+  const delivered: { agentId: string; text: string; behavior?: string; sourceAgentId?: string | null; args: string[] }[] = [];
+  let sendResponses: Record<string, string | Error> = {};
+  let nextSendError: Error | null = null;
   const cli: PaseoCli = {
     async run(_link, args, options) {
       const [command, agentId] = args;
@@ -24,9 +26,18 @@ function fakeRemote(statuses: Record<string, string | Error>) {
       if (status === undefined) throw new Error(`Agent not found: ${agentId}`);
       if (command === "inspect") return JSON.stringify({ Id: agentId, Status: status, UpdatedAt: "2020-01-01T00:00:00.000Z" });
       if (command === "send") {
-        delivered.push({ agentId, text: options?.promptText ?? "" });
+        if (nextSendError) {
+          const err = nextSendError;
+          nextSendError = null;
+          throw err;
+        }
+        const behaviorIdx = args.indexOf("--behavior");
+        const behavior = behaviorIdx >= 0 ? args[behaviorIdx + 1] : undefined;
+        const custom = sendResponses[agentId];
+        if (custom instanceof Error) throw custom;
+        delivered.push({ agentId, text: options?.promptText ?? "", behavior, sourceAgentId: options?.sourceAgentId, args: [...args] });
         statuses[agentId] = "running";
-        return "{}";
+        return custom ?? "{}";
       }
       throw new Error(`unexpected command ${command}`);
     },
@@ -34,7 +45,17 @@ function fakeRemote(statuses: Record<string, string | Error>) {
       throw new Error("no local calls expected");
     },
   };
-  return { cli, delivered, statuses };
+  return {
+    cli,
+    delivered,
+    statuses,
+    setSendResponse: (agentId: string, response: string | Error) => {
+      sendResponses[agentId] = response;
+    },
+    failNextSend: (err: Error) => {
+      nextSendError = err;
+    },
+  };
 }
 
 function setup(statuses: Record<string, string | Error>) {
@@ -50,10 +71,15 @@ function setup(statuses: Record<string, string | Error>) {
     lifecycle: createAgentLifecycle({ cli: remote.cli, watches, startedAgents: createStartedAgents(dir) }),
     ownDaemon: async () => self,
   });
-  const send = (agentId: string, prompt: string) =>
-    tools.call("send_agent_prompt", { daemon: "mac", agentId, prompt, notifyOnFinish: false }, { callerAgentId: "caller-1" });
+  const send = (
+    agentId: string,
+    prompt: string,
+    extra: { activeTurnBehavior?: string; notifyOnFinish?: boolean } = {},
+    callerAgentId: string | null = "caller-1",
+  ) =>
+    tools.call("send_agent_prompt", { daemon: "mac", agentId, prompt, notifyOnFinish: false, ...extra }, { callerAgentId });
   const deliver = () => messenger.runRound();
-  return { ...remote, queue, send, deliver };
+  return { ...remote, queue, watches, tools, send, deliver };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -161,5 +187,102 @@ describe("queued message delivery", () => {
     const dir = makeTempDir("cd-queue-");
     createMessageQueue(dir).add({ peerServerId: "srv_mac", agentId: "a1", text: "hello", callerAgentId: null }, new Date());
     expect(createMessageQueue(dir).list()).toHaveLength(1);
+  });
+});
+
+describe("three-tier activeTurnBehavior (queue, steer, interrupt)", () => {
+  it("passes --behavior queue and callerAgentId on default queue sends", async () => {
+    const { send, delivered } = setup({ a1: "idle" });
+    await send("a1", "Routine check.");
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].behavior).toBe("queue");
+    expect(delivered[0].sourceAgentId).toBe("caller-1");
+    expect(delivered[0].args).toContain("--json");
+  });
+
+  it("rejects unknown activeTurnBehavior values", async () => {
+    const { send, delivered } = setup({ a1: "idle" });
+    const result = await send("a1", "hello", { activeTurnBehavior: "urgent" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Invalid input for send_agent_prompt");
+    expect(delivered).toEqual([]);
+  });
+
+  it("steers a working agent immediately with --behavior steer and surfaces CLI guidance", async () => {
+    const { send, delivered, queue, setSendResponse } = setup({ a1: "running" });
+    setSendResponse(
+      "a1",
+      JSON.stringify({
+        agentId: "a1",
+        status: "queued",
+        activeTurnBehavior: "steer",
+        message: "Steering the running turn",
+      }),
+    );
+    const result = await send("a1", "Change direction now.", { activeTurnBehavior: "steer" });
+    expect(result).toEqual({
+      text: "Sent steer to agent a1 on mac: Steering the running turn.",
+    });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].behavior).toBe("steer");
+    expect(delivered[0].sourceAgentId).toBe("caller-1");
+    expect(queue.list()).toEqual([]);
+  });
+
+  it("sends at once with --behavior steer when the agent is idle", async () => {
+    const { send, delivered } = setup({ a1: "idle" });
+    const result = await send("a1", "Start now.", { activeTurnBehavior: "steer" });
+    expect(result).toEqual({ text: "Sent to agent a1 on mac." });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].behavior).toBe("steer");
+  });
+
+  it("interrupts a working agent immediately with --behavior interrupt", async () => {
+    const { send, delivered, queue } = setup({ a1: "running" });
+    const result = await send("a1", "Stop immediately.", { activeTurnBehavior: "interrupt" });
+    expect(result).toEqual({ text: "Interrupted agent a1 on mac." });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].behavior).toBe("interrupt");
+    expect(delivered[0].sourceAgentId).toBe("caller-1");
+    expect(queue.list()).toEqual([]);
+  });
+
+  it("flushes earlier locally queued messages ahead of a steer or interrupt in FIFO order", async () => {
+    const { send, delivered, queue } = setup({ a1: "running" });
+    await send("a1", "first-queued");
+    await send("a1", "second-queued");
+    expect(queue.list()).toHaveLength(2);
+
+    const result = await send("a1", "urgent-steer", { activeTurnBehavior: "steer" });
+    expect(result).toEqual({
+      text: "Sent steer to agent a1 on mac (carried 2 earlier queued messages ahead of it).",
+    });
+    expect(queue.list()).toEqual([]);
+    expect(delivered.map((entry) => entry.behavior)).toEqual(["queue", "queue", "steer"]);
+    expect(delivered[0].text).toContain("first-queued");
+    expect(delivered[1].text).toContain("second-queued");
+    expect(delivered[2].text).toContain("urgent-steer");
+  });
+
+  it("aborts steer without breaking order if flushing an earlier queued message fails transiently", async () => {
+    const { send, delivered, queue, failNextSend } = setup({ a1: "running" });
+    await send("a1", "first-queued");
+    failNextSend(new Error("relay connection timed out"));
+
+    const result = await send("a1", "urgent-steer", { activeTurnBehavior: "steer" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Could not reach mac");
+    expect(delivered).toEqual([]);
+    expect(queue.list()).toHaveLength(1);
+    expect(queue.list()[0].inFlight).toBe(false);
+  });
+
+  it("fails immediately without queueing when peer is unreachable for steer or interrupt", async () => {
+    const { send, queue } = setup({ a1: new Error("cannot connect to relay") });
+    const steerRes = await send("a1", "urgent", { activeTurnBehavior: "steer" });
+    const interruptRes = await send("a1", "stop", { activeTurnBehavior: "interrupt" });
+    expect(steerRes.isError).toBe(true);
+    expect(interruptRes.isError).toBe(true);
+    expect(queue.list()).toEqual([]);
   });
 });

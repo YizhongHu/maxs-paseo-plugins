@@ -312,7 +312,7 @@ and routing are unchanged.
 | `list_workspaces(daemon)` | That daemon's workspaces. |
 | `list_agents(daemon)` | That daemon's agents, with status and folder. |
 | `get_agent_activity(daemon, agentId, tail)` | An agent's recent activity. |
-| `send_agent_prompt(daemon, agentId, prompt, notifyOnFinish)` | Sends a message; see below. |
+| `send_agent_prompt(daemon, agentId, prompt, activeTurnBehavior?, notifyOnFinish)` | Sends a message (`queue`, `steer`, or `interrupt`); see below. |
 | `create_agent(daemon, cwd, prompt, mode, provider?, title?, notifyOnFinish)` | Starts a new agent; see below. |
 | `archive_agent(daemon, agentId)` | Archives an agent that `create_agent` started, and the workspace it made for it. |
 
@@ -355,25 +355,31 @@ The CLI shows each agent's folder but not its workspace, so the check goes by fo
 in that workspace with a different folder is archived with it. Paseo's own tools do not do this:
 they give an agent its workspace's folder.
 
-## Sending without interrupting
+## Sending messages (`queue`, `steer`, and `interrupt`)
 
-`send_agent_prompt` never interrupts a working agent:
+`send_agent_prompt` supports three `activeTurnBehavior` tiers matching `paseo send --behavior`:
 
-- If the agent is idle, the message goes at once with `paseo send`.
-- If it is working, the message is queued and the sender is told so. Every 15 seconds the plugin
-  delivers the oldest queued message for each agent that has become idle. The queue survives a
-  restart.
+- **`"queue"` (default):** Never interrupts a working agent. If the agent is idle, the message goes at
+  once with `paseo send --behavior queue`. If it is working (or earlier messages are waiting), the
+  message is buffered in the plugin's local queue and delivered in order every 15 seconds once the
+  agent becomes idle. The queue survives a restart.
+- **`"steer"`:** Joins the target agent's running turn (or waits until the turn ends if the remote
+  agent's provider cannot steer, because agent-originated sends pass `PASEO_AGENT_ID`). Any earlier
+  locally queued messages for that agent are flushed into the remote daemon's queue ahead of it in
+  order. Requires the peer daemon to be reachable immediately (never held offline).
+- **`"interrupt"`:** Cancels the target agent's running turn and starts a new turn with this message,
+  carrying any earlier locally queued messages for that agent ahead of it in order. Requires the peer
+  daemon to be reachable immediately (never held offline).
 - Each message says which agent and daemon sent it and how to reply. The app shows a received
   message, finish notice or not-delivered notice as a compact row; a message or finish notice
   expands to its text. Calls to `send_agent_prompt`, `create_agent` and `archive_agent` show as
   compact rows too; a send or create expands to its prompt.
 - With `notifyOnFinish` (on by default), the sender is told when the agent finishes, with its last
-  message. Paseo's own tool steers that notice into the sender's running turn; this one waits until
-  the sender is idle, so it never interrupts the sender either.
+  message. Finish notices are always delivered with `--behavior queue` once the sender is idle, so
+  they never interrupt the sender.
 
-The plugin checks and sends to one agent at a time, so two messages cannot both find an agent idle.
-A target that starts a turn of its own between the plugin's check and its send is still interrupted,
-as it would be by Paseo's own `send_agent_prompt`.
+The plugin checks and sends to one agent at a time, and passes `--behavior queue` on queue-tier
+deliveries so even a turn started between check and send is queued instead of interrupted.
 
 Limits, each reported to the sender:
 
