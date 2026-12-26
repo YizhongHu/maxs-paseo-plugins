@@ -32,6 +32,9 @@ export interface PaseoCliCommand {
 export interface PaseoCliOptions {
   // Passed through a file, so no prompt can be read as an option or overflow the argument list.
   promptText?: string;
+  // Set PASEO_AGENT_ID for agent-originated sends so Paseo applies agent-to-agent delivery rules
+  // (e.g. steer falls back to queue on providers that cannot steer instead of interrupting).
+  sourceAgentId?: string | null;
 }
 
 export interface PaseoCli {
@@ -79,16 +82,23 @@ function runPaseo(cli: PaseoCliCommand, args: readonly string[], env: NodeJS.Pro
   );
 }
 
+function envWithSourceAgent(base: NodeJS.ProcessEnv, options?: PaseoCliOptions): NodeJS.ProcessEnv {
+  const env = { ...base };
+  delete env.PASEO_AGENT_ID;
+  if (options?.sourceAgentId) env.PASEO_AGENT_ID = options.sourceAgentId;
+  return env;
+}
+
 export function createPaseoCli(cli: PaseoCliCommand, timeoutMs = CLI_TIMEOUT_MS): PaseoCli {
   return {
     run(peer, args, options) {
-      const env = { ...process.env };
+      const env = envWithSourceAgent(process.env, options);
       delete env.PASEO_PASSWORD;
       if (peer.password) env.PASEO_PASSWORD = peer.password;
       return runPaseo(cli, ["--host", peer.link, ...args], env, timeoutMs, options);
     },
     runLocal(args, options) {
-      return runPaseo(cli, ["--home", cli.home, ...args], process.env, timeoutMs, options);
+      return runPaseo(cli, ["--home", cli.home, ...args], envWithSourceAgent(process.env, options), timeoutMs, options);
     },
   };
 }

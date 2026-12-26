@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Peer } from "../shared/cross-daemon.shared";
 import { randomBytes } from "node:crypto";
 import type { AgentLifecycle, WorkspaceCleanup } from "./agent-lifecycle.server";
-import { describeError, MaybeDeliveredError, type Messenger } from "./messenger.server";
+import { activeTurnBehaviorSchema, describeError, MaybeDeliveredError, type Messenger } from "./messenger.server";
 import type { PaseoCli } from "./paseo-cli.server";
 
 export interface DaemonIdentity {
@@ -89,6 +89,15 @@ function findPeer(peers: readonly Peer[], ref: string): Peer | string {
 const MAX_PROMPT_CHARACTERS = 50_000;
 // paseo run takes its prompt on the command line, and Linux caps one argument at 128 KiB.
 const MAX_FIRST_PROMPT_CHARACTERS = 30_000;
+
+const activeTurnBehaviorInput = activeTurnBehaviorSchema
+  .optional()
+  .describe(
+    'How to deliver if the target agent is working. "queue" (default): wait until the running turn ends, in order. ' +
+      '"steer": join the running turn (or wait until turn end if the provider cannot steer). ' +
+      '"interrupt": stop the running turn and start a new turn with this message. ' +
+      'A steer or interrupt carries any earlier queued messages for that agent ahead of it in order, and fails immediately if the peer daemon is unreachable.',
+  );
 
 const notifyOnFinishInput = z
   .boolean()
@@ -177,27 +186,52 @@ export function createTools(deps: ToolDependencies): Tools {
     defineTool({
       name: "send_agent_prompt",
       description:
-        "Send a message to an agent on another Paseo daemon. If the agent is working, the message is queued " +
-        "and delivered when it is idle, so its work is not interrupted. To hand over new work, start a fresh " +
-        "agent with create_agent instead of messaging an unrelated one.",
+        "Send a message to an agent on another Paseo daemon. Supports three activeTurnBehavior tiers like paseo send: " +
+        '"queue" (default: waits until the agent is idle without interrupting), "steer" (joins the running turn, or waits ' +
+        'until it ends if the provider cannot steer), and "interrupt" (cancels the running turn and starts a new turn). ' +
+        "To hand over new work, start a fresh agent with create_agent instead of messaging an unrelated one.",
       input: z.object({
         daemon: daemonInput,
         agentId: agentIdInput,
         prompt: z.string().min(1).max(MAX_PROMPT_CHARACTERS),
+        activeTurnBehavior: activeTurnBehaviorInput,
         notifyOnFinish: notifyOnFinishInput,
       }),
-      run: async ({ daemon, agentId, prompt, notifyOnFinish }, { callerAgentId }) => {
+      run: async ({ daemon, agentId, prompt, activeTurnBehavior, notifyOnFinish }, { callerAgentId }) => {
         const text = composeMessage(await deps.ownDaemon(), callerAgentId, prompt);
         const promise = notifyOnFinish && callerAgentId ? " You will be told when it finishes." : "";
         return reachPeer(daemon, async (peer) => {
           try {
-            const outcome = await deps.messenger.send({ peer, agentRef: agentId, text, callerAgentId, notifyOnFinish });
+            const outcome = await deps.messenger.send({
+              peer,
+              agentRef: agentId,
+              text,
+              callerAgentId,
+              notifyOnFinish,
+              activeTurnBehavior: activeTurnBehavior ?? "queue",
+            });
             const target = `Agent ${outcome.agentId} on ${peer.name}`;
             if (outcome.kind === "sent") return { text: `Sent to agent ${outcome.agentId} on ${peer.name}.${promise}` };
             if (outcome.kind === "queued") {
               return { text: `${target} is working. Your message is queued and will be delivered when it is idle.${promise}` };
             }
-            return { text: `${target} has earlier messages waiting. Yours is queued behind them.${promise}` };
+            if (outcome.kind === "queued-behind") {
+              return { text: `${target} has earlier messages waiting. Yours is queued behind them.${promise}` };
+            }
+            const carried =
+              outcome.carriedCount > 0
+                ? ` (carried ${outcome.carriedCount} earlier queued message${outcome.carriedCount === 1 ? "" : "s"} ahead of it)`
+                : "";
+            const guidanceText = outcome.guidance
+              ? /[.!?]$/.test(outcome.guidance)
+                ? outcome.guidance
+                : `${outcome.guidance}.`
+              : "";
+            const guidance = guidanceText ? `: ${guidanceText}` : ".";
+            if (outcome.kind === "steered") {
+              return { text: `Sent steer to agent ${outcome.agentId} on ${peer.name}${carried}${guidance}${promise}` };
+            }
+            return { text: `Interrupted agent ${outcome.agentId} on ${peer.name}${carried}${guidance}${promise}` };
           } catch (error) {
             if (error instanceof MaybeDeliveredError) {
               return { text: `${error.message} Check with get_agent_activity before sending again.`, isError: true };

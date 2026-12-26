@@ -43,6 +43,7 @@ const sentInputSchema = z.object({
   agentId: z.string().optional(),
   cwd: z.string().optional(),
   prompt: z.string().optional(),
+  activeTurnBehavior: z.enum(["queue", "steer", "interrupt"]).optional(),
 });
 const textPartsSchema = z.array(z.object({ type: z.literal("text"), text: z.string() }));
 const resultTextSchema = z.union([
@@ -66,13 +67,24 @@ const RUNNING_DETAIL: Record<SentTool, string> = {
 };
 
 function describeSentCall(tool: SentTool, input: SentInput): { title: string; body?: string } {
-  const { daemon, agentId, cwd, prompt } = input;
+  const { daemon, agentId, cwd, prompt, activeTurnBehavior } = input;
   const body = prompt === undefined ? {} : { body: prompt };
   switch (tool) {
-    case "send_agent_prompt":
+    case "send_agent_prompt": {
+      if (activeTurnBehavior === "steer") {
+        return daemon && agentId
+          ? { title: `Steer agent ${shortId(agentId)} on ${daemon}`, ...body }
+          : { title: "Steer an agent on another daemon", ...body };
+      }
+      if (activeTurnBehavior === "interrupt") {
+        return daemon && agentId
+          ? { title: `Interrupt agent ${shortId(agentId)} on ${daemon}`, ...body }
+          : { title: "Interrupt an agent on another daemon", ...body };
+      }
       return daemon && agentId
         ? { title: `Message to agent ${shortId(agentId)} on ${daemon}`, ...body }
         : { title: "Message to an agent on another daemon", ...body };
+    }
     case "create_agent":
       return daemon && cwd
         ? { title: `Start an agent on ${daemon} in ${cwd}`, ...body }

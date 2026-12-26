@@ -1,9 +1,29 @@
 import { randomBytes } from "node:crypto";
+import { z } from "zod";
 import type { Peer } from "../shared/cross-daemon.shared";
 import type { MessageQueue, QueuedMessage } from "./message-queue.server";
 import { inspectAgent } from "./agent-state.server";
 import { type Daemon, type PaseoCli, runOn } from "./paseo-cli.server";
 import type { Watch, WatchList } from "./watch-list.server";
+
+export const activeTurnBehaviorSchema = z.enum(["queue", "steer", "interrupt"]);
+export type ActiveTurnBehavior = z.infer<typeof activeTurnBehaviorSchema>;
+
+const cliSendResponseSchema = z.object({
+  status: z.string().optional(),
+  activeTurnBehavior: activeTurnBehaviorSchema.optional(),
+  message: z.string().optional(),
+});
+type CliSendResponse = z.infer<typeof cliSendResponseSchema>;
+
+function parseCliSendResponse(raw: string): CliSendResponse | null {
+  try {
+    const parsed = cliSendResponseSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
 
 const MAX_MESSAGE_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_WAITING_PER_AGENT = 20;
@@ -25,9 +45,15 @@ export interface SendRequest {
   text: string;
   callerAgentId: string | null;
   notifyOnFinish: boolean;
+  activeTurnBehavior?: ActiveTurnBehavior;
 }
 
-export type SendOutcome = { kind: "sent" | "queued" | "queued-behind"; agentId: string };
+export type SendOutcome =
+  | { kind: "sent"; agentId: string; behavior: ActiveTurnBehavior }
+  | { kind: "queued"; agentId: string; behavior: ActiveTurnBehavior }
+  | { kind: "queued-behind"; agentId: string; behavior: ActiveTurnBehavior }
+  | { kind: "steered"; agentId: string; behavior: ActiveTurnBehavior; carriedCount: number; guidance?: string }
+  | { kind: "interrupted"; agentId: string; behavior: ActiveTurnBehavior; carriedCount: number; guidance?: string };
 
 interface MessengerDependencies {
   queue: MessageQueue;
@@ -69,9 +95,20 @@ export function createMessenger({ queue, watches, readPeers, cli, now = Date.now
     }
   }
 
-  async function deliver(daemon: Daemon, agentId: string, text: string): Promise<void> {
+  async function deliver(
+    daemon: Daemon,
+    agentId: string,
+    text: string,
+    options: { behavior: ActiveTurnBehavior; sourceAgentId?: string | null },
+  ): Promise<CliSendResponse | null> {
     try {
-      await runOn(cli, daemon, ["send", agentId, "--no-wait"], { promptText: text });
+      const raw = await runOn(
+        cli,
+        daemon,
+        ["send", agentId, "--no-wait", "--behavior", options.behavior, "--json"],
+        { promptText: text, sourceAgentId: options.sourceAgentId },
+      );
+      return parseCliSendResponse(raw);
     } catch (error) {
       if (CUT_OFF.test(describeError(error, daemon))) {
         throw new MaybeDeliveredError(`The send timed out, so the message may have been delivered to agent ${agentId}.`);
@@ -84,18 +121,70 @@ export function createMessenger({ queue, watches, readPeers, cli, now = Date.now
     if (callerAgentId) queue.add({ peerServerId: null, agentId: callerAgentId, text, callerAgentId: null }, new Date(now()));
   }
 
-  function watchIfAsked(peer: Peer, agentId: string, callerAgentId: string | null, notify: boolean, updatedAt: string) {
+  function watchIfAsked(
+    peer: Peer,
+    agentId: string,
+    callerAgentId: string | null,
+    notify: boolean,
+    updatedAt: string,
+    sawBusy = false,
+  ) {
     if (notify && callerAgentId) {
-      watches.add({ peerServerId: peer.serverId, agentId, callerAgentId, updatedAtBeforeSend: updatedAt }, new Date(now()));
+      watches.add({ peerServerId: peer.serverId, agentId, callerAgentId, updatedAtBeforeSend: updatedAt, sawBusy }, new Date(now()));
     }
+  }
+
+  async function flushPendingToRemoteQueue(peer: Peer, agentId: string, updatedAt: string, busy: boolean): Promise<number> {
+    const pending = queue.list().filter((message) => message.peerServerId === peer.serverId && message.agentId === agentId);
+    let carriedCount = 0;
+    for (const message of pending) {
+      if (message.inFlight) {
+        dropMessage(message, peer.name, "its send was cut off by a restart, so it may have been delivered. Check before sending again.");
+        continue;
+      }
+      if (now() - Date.parse(message.queuedAt) > MAX_MESSAGE_AGE_MS) {
+        dropMessage(message, peer.name, "it waited more than 24 hours for the agent to become idle.");
+        continue;
+      }
+      queue.setInFlight(message.id, true);
+      try {
+        await deliver(peer, agentId, message.text, { behavior: "queue", sourceAgentId: message.callerAgentId });
+        queue.remove(message.id);
+        watchIfAsked(peer, agentId, message.callerAgentId, message.notifyOnFinish, updatedAt, busy);
+        carriedCount += 1;
+      } catch (error) {
+        const reason = describeError(error, peer);
+        if (error instanceof MaybeDeliveredError || PERMANENT_FAILURE.test(reason)) {
+          dropMessage(message, peer.name, reason);
+        } else {
+          queue.setInFlight(message.id, false);
+        }
+        throw error;
+      }
+    }
+    return carriedCount;
   }
 
   async function send(request: SendRequest): Promise<SendOutcome> {
     const { peer, text, callerAgentId, notifyOnFinish } = request;
+    const behavior: ActiveTurnBehavior = request.activeTurnBehavior ?? "queue";
     // Outside the lock this only resolves a prefix to the full ID: the reading may be stale by the
     // time the lock is held, so the agent is read again inside it.
     const { id: agentId } = await inspectAgent(cli, peer, request.agentRef);
     return withAgentLock(peer, agentId, async () => {
+      if (behavior !== "queue") {
+        const state = await inspectAgent(cli, peer, agentId);
+        const carriedCount = await flushPendingToRemoteQueue(peer, agentId, state.updatedAt, state.busy);
+        const cliResponse = await deliver(peer, agentId, text, { behavior, sourceAgentId: callerAgentId });
+        const guidance = cliResponse?.message?.trim() || undefined;
+        if (!state.busy && carriedCount === 0 && cliResponse?.status !== "queued") {
+          watchIfAsked(peer, agentId, callerAgentId, notifyOnFinish, state.updatedAt, false);
+          return { kind: "sent", agentId, behavior };
+        }
+        watchIfAsked(peer, agentId, callerAgentId, notifyOnFinish, state.updatedAt, true);
+        return { kind: behavior === "steer" ? "steered" : "interrupted", agentId, behavior, carriedCount, guidance };
+      }
+
       const waiting = queue.countPendingFor(peer.serverId, agentId);
       if (waiting >= MAX_WAITING_PER_AGENT) {
         throw new Error(`${MAX_WAITING_PER_AGENT} messages are already waiting for agent ${agentId}. Try again once it has read them.`);
@@ -103,16 +192,17 @@ export function createMessenger({ queue, watches, readPeers, cli, now = Date.now
       const queueIt = () => queue.add({ peerServerId: peer.serverId, agentId, text, callerAgentId, notifyOnFinish }, new Date(now()));
       if (waiting > 0) {
         queueIt();
-        return { kind: "queued-behind", agentId };
+        return { kind: "queued-behind", agentId, behavior };
       }
       const state = await inspectAgent(cli, peer, agentId);
       if (state.busy) {
         queueIt();
-        return { kind: "queued", agentId };
+        return { kind: "queued", agentId, behavior };
       }
-      await deliver(peer, agentId, text);
-      watchIfAsked(peer, agentId, callerAgentId, notifyOnFinish, state.updatedAt);
-      return { kind: "sent", agentId };
+      const cliResponse = await deliver(peer, agentId, text, { behavior: "queue", sourceAgentId: callerAgentId });
+      const remotelyQueued = cliResponse?.status === "queued";
+      watchIfAsked(peer, agentId, callerAgentId, notifyOnFinish, state.updatedAt, remotelyQueued);
+      return { kind: remotelyQueued ? "queued" : "sent", agentId, behavior };
     });
   }
 
@@ -136,13 +226,27 @@ export function createMessenger({ queue, watches, readPeers, cli, now = Date.now
     // A daemon that is switched off, or not synced yet, keeps its messages until they expire.
     if (daemon === undefined) return;
     await withAgentLock(daemon, message.agentId, async () => {
+      const current = queue.list().find((entry) => entry.id === message.id);
+      if (!current || current.inFlight) return;
       try {
         const before = await inspectAgent(cli, daemon, message.agentId);
         if (before.busy) return;
         queue.setInFlight(message.id, true);
-        await deliver(daemon, message.agentId, message.text);
+        const cliResponse = await deliver(daemon, message.agentId, message.text, {
+          behavior: "queue",
+          sourceAgentId: message.callerAgentId,
+        });
         queue.remove(message.id);
-        if (daemon) watchIfAsked(daemon, message.agentId, message.callerAgentId, message.notifyOnFinish, before.updatedAt);
+        if (daemon) {
+          watchIfAsked(
+            daemon,
+            message.agentId,
+            message.callerAgentId,
+            message.notifyOnFinish,
+            before.updatedAt,
+            cliResponse?.status === "queued",
+          );
+        }
       } catch (error) {
         const reason = describeError(error, daemon);
         if (error instanceof MaybeDeliveredError || PERMANENT_FAILURE.test(reason)) {
