@@ -7,7 +7,7 @@ function setup() {
   const daemons = fakeDaemons();
   const { tools, queue, watches, tick } = fakeTools(makeTempDir("cd-notify-"), daemons);
   const send = (agentId: string, input: object = {}, callerAgentId: string | null = "caller-1") =>
-    tools.call("send_agent_prompt", { daemon: "mac", agentId, prompt: "Run the tests.", ...input }, { callerAgentId });
+    tools.call("send_agent_prompt", { daemon: "mac", agentId, prompt: "Run the tests.", activeTurnBehavior: "queue", ...input }, { callerAgentId });
   const noticesTo = (agentId: string) => daemons.delivered.filter((entry) => entry.where === "local" && entry.agentId === agentId);
   return { ...daemons, queue, watches, send, tick, noticesTo };
 }

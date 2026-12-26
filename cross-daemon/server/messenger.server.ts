@@ -6,7 +6,11 @@ import { inspectAgent } from "./agent-state.server";
 import { type Daemon, type PaseoCli, runOn } from "./paseo-cli.server";
 import type { Watch, WatchList } from "./watch-list.server";
 
-export const activeTurnBehaviorSchema = z.enum(["queue", "steer", "interrupt"]);
+export const ACTIVE_TURN_BEHAVIOR_ERROR =
+  'activeTurnBehavior is required and must be one of "queue", "steer", or "interrupt"';
+export const activeTurnBehaviorSchema = z.enum(["queue", "steer", "interrupt"], {
+  error: ACTIVE_TURN_BEHAVIOR_ERROR,
+});
 export type ActiveTurnBehavior = z.infer<typeof activeTurnBehaviorSchema>;
 
 const cliSendResponseSchema = z.object({
@@ -45,7 +49,7 @@ export interface SendRequest {
   text: string;
   callerAgentId: string | null;
   notifyOnFinish: boolean;
-  activeTurnBehavior?: ActiveTurnBehavior;
+  activeTurnBehavior: ActiveTurnBehavior;
 }
 
 export type SendOutcome =
@@ -167,7 +171,11 @@ export function createMessenger({ queue, watches, readPeers, cli, now = Date.now
 
   async function send(request: SendRequest): Promise<SendOutcome> {
     const { peer, text, callerAgentId, notifyOnFinish } = request;
-    const behavior: ActiveTurnBehavior = request.activeTurnBehavior ?? "queue";
+    const parsedBehavior = activeTurnBehaviorSchema.safeParse(request.activeTurnBehavior);
+    if (!parsedBehavior.success) {
+      throw new Error(`${ACTIVE_TURN_BEHAVIOR_ERROR}.`);
+    }
+    const behavior: ActiveTurnBehavior = parsedBehavior.data;
     // Outside the lock this only resolves a prefix to the full ID: the reading may be stale by the
     // time the lock is held, so the agent is read again inside it.
     const { id: agentId } = await inspectAgent(cli, peer, request.agentRef);

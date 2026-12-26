@@ -90,14 +90,13 @@ const MAX_PROMPT_CHARACTERS = 50_000;
 // paseo run takes its prompt on the command line, and Linux caps one argument at 128 KiB.
 const MAX_FIRST_PROMPT_CHARACTERS = 30_000;
 
-const activeTurnBehaviorInput = activeTurnBehaviorSchema
-  .optional()
-  .describe(
-    'How to deliver if the target agent is working. "queue" (default): wait until the running turn ends, in order. ' +
-      '"steer": join the running turn (or wait until turn end if the provider cannot steer). ' +
-      '"interrupt": stop the running turn and start a new turn with this message. ' +
-      'A steer or interrupt carries any earlier queued messages for that agent ahead of it in order, and fails immediately if the peer daemon is unreachable.',
-  );
+const activeTurnBehaviorInput = activeTurnBehaviorSchema.describe(
+  'Required delivery tier matching the message\'s urgency evaluation (no default). ' +
+    '"queue" ([routine]): wait until the running turn ends, in order; use for reports, ready PRs, completion, non-blocking questions, and FYIs. ' +
+    '"steer" ([urgent]): join the running turn, or wait until it ends if the provider cannot steer; use only when waiting costs real time or resources, and follow up if unacknowledged because an unread steer is lost if the turn stops. ' +
+    '"interrupt" ([stop]): stop the running turn and start a new turn; use only to stop harmful or irreversible action. ' +
+    "A steer or interrupt carries earlier locally queued messages for that agent ahead of it in order, and fails immediately if the peer daemon is unreachable.",
+);
 
 const notifyOnFinishInput = z
   .boolean()
@@ -186,9 +185,12 @@ export function createTools(deps: ToolDependencies): Tools {
     defineTool({
       name: "send_agent_prompt",
       description:
-        "Send a message to an agent on another Paseo daemon. Supports three activeTurnBehavior tiers like paseo send: " +
-        '"queue" (default: waits until the agent is idle without interrupting), "steer" (joins the running turn, or waits ' +
-        'until it ends if the provider cannot steer), and "interrupt" (cancels the running turn and starts a new turn). ' +
+        "Send a message to an agent on another Paseo daemon. Before sending, decide whether the message is needed at all, " +
+        "state its urgency tag on the first line, and pass the required activeTurnBehavior tier matching that evaluation " +
+        "(delivery mirrors paseo send --behavior): " +
+        '[routine] -> "queue" (waits until the running turn ends without interrupting; use for reports, ready PRs, completion, non-blocking questions, and batch FYIs); ' +
+        '[urgent] -> "steer" (joins the running turn, or waits until it ends if the provider cannot steer; use only when waiting costs real time or resources — an unread steer is lost if the turn stops, so follow up if unacknowledged); ' +
+        '[stop] -> "interrupt" (cancels the running turn and starts a new turn; use only to stop harmful or irreversible action). ' +
         "To hand over new work, start a fresh agent with create_agent instead of messaging an unrelated one.",
       input: z.object({
         daemon: daemonInput,
@@ -208,7 +210,7 @@ export function createTools(deps: ToolDependencies): Tools {
               text,
               callerAgentId,
               notifyOnFinish,
-              activeTurnBehavior: activeTurnBehavior ?? "queue",
+              activeTurnBehavior,
             });
             const target = `Agent ${outcome.agentId} on ${peer.name}`;
             if (outcome.kind === "sent") return { text: `Sent to agent ${outcome.agentId} on ${peer.name}.${promise}` };

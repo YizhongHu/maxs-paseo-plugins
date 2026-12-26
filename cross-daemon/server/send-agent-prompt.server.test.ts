@@ -77,7 +77,11 @@ function setup(statuses: Record<string, string | Error>) {
     extra: { activeTurnBehavior?: string; notifyOnFinish?: boolean } = {},
     callerAgentId: string | null = "caller-1",
   ) =>
-    tools.call("send_agent_prompt", { daemon: "mac", agentId, prompt, notifyOnFinish: false, ...extra }, { callerAgentId });
+    tools.call(
+      "send_agent_prompt",
+      { daemon: "mac", agentId, prompt, activeTurnBehavior: "queue", notifyOnFinish: false, ...extra },
+      { callerAgentId },
+    );
   const deliver = () => messenger.runRound();
   return { ...remote, queue, watches, tools, send, deliver };
 }
@@ -191,7 +195,33 @@ describe("queued message delivery", () => {
 });
 
 describe("three-tier activeTurnBehavior (queue, steer, interrupt)", () => {
-  it("passes --behavior queue and callerAgentId on default queue sends", async () => {
+  it("declares activeTurnBehavior as required in the tool schema with urgency evaluation guidance", () => {
+    const { tools } = setup({ a1: "idle" });
+    const def = tools.definitions.find((tool) => tool.name === "send_agent_prompt");
+    expect(def).toBeDefined();
+    expect(def?.inputSchema.required).toEqual(expect.arrayContaining(["daemon", "agentId", "prompt", "activeTurnBehavior"]));
+    expect(def?.description).toContain("[routine]");
+    expect(def?.description).toContain("[urgent]");
+    expect(def?.description).toContain("[stop]");
+  });
+
+  it("refuses calls that omit activeTurnBehavior with a clear error naming all three tiers", async () => {
+    const { tools, delivered, queue } = setup({ a1: "idle" });
+    const result = await tools.call(
+      "send_agent_prompt",
+      { daemon: "mac", agentId: "a1", prompt: "hello", notifyOnFinish: false },
+      { callerAgentId: "caller-1" },
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Invalid input for send_agent_prompt");
+    expect(result.text).toContain('"queue"');
+    expect(result.text).toContain('"steer"');
+    expect(result.text).toContain('"interrupt"');
+    expect(delivered).toEqual([]);
+    expect(queue.list()).toEqual([]);
+  });
+
+  it("passes --behavior queue and callerAgentId on queue sends", async () => {
     const { send, delivered } = setup({ a1: "idle" });
     await send("a1", "Routine check.");
     expect(delivered).toHaveLength(1);
@@ -200,11 +230,14 @@ describe("three-tier activeTurnBehavior (queue, steer, interrupt)", () => {
     expect(delivered[0].args).toContain("--json");
   });
 
-  it("rejects unknown activeTurnBehavior values", async () => {
+  it("rejects unknown activeTurnBehavior values naming all three tiers", async () => {
     const { send, delivered } = setup({ a1: "idle" });
     const result = await send("a1", "hello", { activeTurnBehavior: "urgent" });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("Invalid input for send_agent_prompt");
+    expect(result.text).toContain('"queue"');
+    expect(result.text).toContain('"steer"');
+    expect(result.text).toContain('"interrupt"');
     expect(delivered).toEqual([]);
   });
 
