@@ -70,6 +70,9 @@ import { createRemoteTargetClient, targetRelayHandler, type RemoteTargetClient, 
 import { targetManifestSchema, targetResponseSchema } from "../shared/target-registry.shared";
 import { readLocalTargetConfig, TargetConfigFileError } from "./target-config-file.server";
 import { isRemoteTargetManifestValid, readRemoteTargetManifests, remoteTargetKey, remoteTargetPairFromKey, remoteTargetPairKey, writeRemoteTargetManifests, type RemoteTargetManifest } from "./remote-target-manifests.server";
+import { tunnelHttpCloseRpc, tunnelHttpPullRpc, tunnelHttpRpc } from "../shared/http-tunnel.shared";
+import { createHttpTunnelForwarder } from "./http-tunnel-forwarder.server";
+import { createHttpTunnelListenerManager } from "./http-tunnel-listener.server";
 
 const DELIVERY_INTERVAL_MS = 15_000;
 export const REMOTE_TARGET_DISCOVERY_BUDGET_MS = 10_000;
@@ -111,6 +114,7 @@ interface CrossDaemonDependencies {
   clientFactory?: RelayCarrierClientFactory;
   helloCacheTtlMs?: number;
   relayServerNameDigest?: (key: string) => string;
+  watchTunnelConfig?: boolean;
 }
 
 async function sendVersionChangeNotification(
@@ -178,7 +182,7 @@ function startToolServer(
 
 export function registerCrossDaemon(
   server: PluginServerContext,
-  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion, compatibility, hostProbe, clientFactory, helloCacheTtlMs, relayServerNameDigest }: CrossDaemonDependencies,
+  { readOwnPeer, stateDir, daemonSecretKey, cli, ownDaemon, relayHandler, targetExecutor, targetRegistry, remoteTargetClient, pluginVersion, compatibility, hostProbe, clientFactory, helloCacheTtlMs, relayServerNameDigest, watchTunnelConfig }: CrossDaemonDependencies,
 ) {
   const settings = server.registerSettings(crossDaemonSettings);
   const stores = Promise.all([stateDir, daemonSecretKey]).then(([dir, key]) => openPasswordStores(dir, key));
@@ -256,6 +260,38 @@ export function registerCrossDaemon(
     pluginVersion: activePluginVersion,
     resolveDaemonVersion: resolveLocalDaemonVersion,
     onSelfTest: recordSelfTestObservation,
+  });
+  const httpTunnelForwarder = createHttpTunnelForwarder({
+    stateDir,
+    readSwitchedOnSettings: async () => switchedOnSettings(await settings.read()),
+    assertLocalCompatibility: async () => {
+      const localCompat = await assertLocalRelayCarrierCompatibility({
+        daemonVersion: await resolveLocalDaemonVersion(),
+        compatibility: activeCompatibility,
+        hostProbe,
+      });
+      if (localCompat.warnUnverified && !receiverWarnedVersions.has(localCompat.version) && !compatibilityCache.hasWarned(`local:${localCompat.version}`)) {
+        receiverWarnedVersions.add(localCompat.version);
+        compatibilityCache.markWarned(`local:${localCompat.version}`, "");
+        console.warn(formatLocalUnverifiedWarning(localCompat.version, activeCompatibility.verifiedPaseoVersions));
+      }
+    },
+  });
+  const httpTunnelListener = createHttpTunnelListenerManager({
+    stateDir,
+    readSwitchedOnSettings: async () => switchedOnSettings(await settings.read()),
+    readPeers: async () => {
+      const opened = await stores;
+      return withPeerPasswords(opened.peers.read(), opened.peerPasswords.read());
+    },
+    ownDaemon,
+    ...(clientFactory ? { clientFactory } : {}),
+    ...(compatibility ? { compatibility } : {}),
+    compatibilityCache,
+    ...(hostProbe ? { hostProbe } : {}),
+    resolveDaemonVersion: resolveLocalDaemonVersion,
+    pluginVersion: activePluginVersion,
+    ...(watchTunnelConfig !== undefined ? { watchConfig: watchTunnelConfig } : {}),
   });
   let testPeer: Peer | undefined;
   const remoteTargetBindings = new Map<string, RemoteTargetBinding>();
@@ -616,6 +652,10 @@ export function registerCrossDaemon(
     return handleRelayCarrierRequest(input, handler);
   });
 
+  server.handle(tunnelHttpRpc, (input) => httpTunnelForwarder.handleHttp(input));
+  server.handle(tunnelHttpPullRpc, (input) => httpTunnelForwarder.handlePull(input));
+  server.handle(tunnelHttpCloseRpc, (input) => httpTunnelForwarder.handleClose(input));
+
   if (process.env.PASEO_CROSS_DAEMON_TEST_ECHO === "1") {
     server.handle(relayCarrierTestTrigger, async ({ peer, payload }) => {
       const offer = await parseHostConnectionOffer(peer.link);
@@ -781,11 +821,13 @@ export function registerCrossDaemon(
     const next = peersToStore({ settings: switchedOnSettings(await settings.read()), ownServerId, stored: peers.read(), ...input });
     peers.write(next);
     compatibilityCache.clear();
+    httpTunnelListener.closeAllPool();
     return { stored: next.length };
   });
 
   server.handle(setPeerPassword, async ({ serverId, password }) => {
     (await stores).peerPasswords.write(serverId, password);
+    httpTunnelListener.invalidatePeer(serverId);
     return { passwordSet: password !== null };
   });
 
@@ -908,15 +950,19 @@ export function registerCrossDaemon(
 
   dropPeersNotAllowed().catch((error: unknown) => console.error("cross-daemon: could not drop peers at start", error));
   refreshConfiguredTargets().catch((error: unknown) => console.error("cross-daemon: could not load target registrations", error));
+  httpTunnelListener.reconcile().catch((error: unknown) => console.error("cross-daemon: could not start HTTP tunnel listeners", error));
   const startupAbort = new AbortController();
   startupCheckPromise = runStartupVersionCheck(startupAbort.signal)
     .catch((error: unknown) => console.error("cross-daemon: startup relay version check failed", error));
   const unsubscribe = settings.subscribe(async (state) => {
     const switchedOn = switchedOnSettings(state);
     invalidateRemoteTargets(switchedOn);
-    if (switchedOnSettings(state) === null) targetSwitchAbort.abort();
-    else if (targetSwitchAbort.signal.aborted) targetSwitchAbort = new AbortController();
+    if (switchedOnSettings(state) === null) {
+      targetSwitchAbort.abort();
+      httpTunnelForwarder.stopAllActive();
+    } else if (targetSwitchAbort.signal.aborted) targetSwitchAbort = new AbortController();
     await dropPeersNotAllowed();
+    await httpTunnelListener.reconcile();
     void refreshRemoteTargets(false).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
   });
   void refreshRemoteTargets(false, true).catch((error: unknown) => console.error("cross-daemon: could not warm remote targets", error));
@@ -926,6 +972,8 @@ export function registerCrossDaemon(
     compatibilityCache.clear();
     invalidateRemoteTargets(null);
     unsubscribe();
+    httpTunnelForwarder.dispose();
+    await httpTunnelListener.dispose();
     (await toolServer).stop();
   };
 }

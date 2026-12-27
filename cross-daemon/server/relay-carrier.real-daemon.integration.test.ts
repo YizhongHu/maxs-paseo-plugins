@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { loadavg } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -108,6 +109,194 @@ describe("real isolated-daemon relay carrier", () => {
       expect(measurement.status).toBe("PASS");
     }
     console.log(`REAL_DAEMON_CARRIER_SUMMARY PASS A(${a.serverId})->B(${b.serverId})->A; exitCode=0`);
+  }, 300_000);
+
+  it.skipIf(!enabled)("forwards HTTP tunnel calls (>= 50 calls median/p95, headers, SSE) and recovers from relay outage across two isolated real daemons", async () => {
+    const targetSockets = new Set<import("node:net").Socket>();
+    const targetServer = createHttpServer((req, res) => {
+      if (req.url === "/health") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/sse") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream");
+        res.setHeader("mcp-session-id", String(req.headers["mcp-session-id"] ?? ""));
+        res.flushHeaders();
+        res.write("event: message\ndata: {\"step\":1}\n\n");
+        setTimeout(() => {
+          if (!res.destroyed) res.end("event: message\ndata: {\"step\":2}\n\n");
+        }, 40);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.setHeader("mcp-session-id", String(req.headers["mcp-session-id"] ?? ""));
+        res.end(JSON.stringify({
+          ok: true,
+          auth: req.headers.authorization ?? null,
+          session: req.headers["mcp-session-id"] ?? null,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }));
+      });
+    });
+    targetServer.on("connection", (sock) => {
+      targetSockets.add(sock);
+      sock.on("close", () => targetSockets.delete(sock));
+    });
+    await new Promise<void>((resolvePromise) => targetServer.listen(0, "127.0.0.1", resolvePromise));
+    const targetAddress = targetServer.address();
+    if (!targetAddress || typeof targetAddress === "string") throw new Error("target did not bind port");
+    const targetUrl = `http://127.0.0.1:${targetAddress.port}`;
+
+    try {
+      const homeA = await mkdtemp("/tmp/cd-tun-a-");
+      const homeB = await mkdtemp("/tmp/cd-tun-b-");
+      homes.push(homeA, homeB);
+      const [portA, portB, listenPort] = await Promise.all([reservePort(), reservePort(), reservePort()]);
+      await Promise.all([configure(homeA, portA), configure(homeB, portB)]);
+      await startDaemon(homeA, portA);
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+      await installCrossDaemon(homeA);
+      const childB = await startDaemon(homeB, portB);
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 3_000));
+      await installCrossDaemon(homeB);
+
+      const [a, b] = await Promise.all([pairing(homeA), pairing(homeB)]);
+
+      const stateDirA = resolve(homeA, "plugin-data", "cross-daemon");
+      const stateDirB = resolve(homeB, "plugin-data", "cross-daemon");
+      mkdirSync(stateDirA, { recursive: true, mode: 0o700 });
+      mkdirSync(stateDirB, { recursive: true, mode: 0o700 });
+      const tunnelFileB = resolve(stateDirB, "tunnels.json");
+      writeFileSync(tunnelFileB, JSON.stringify({
+        version: 1,
+        enabled: true,
+        routes: [{
+          name: "example-service",
+          enabled: true,
+          targetUrl,
+          allowedPeers: [a.serverId],
+          deadlineMs: 10_000,
+        }],
+      }), { mode: 0o600 });
+      chmodSync(tunnelFileB, 0o600);
+
+      const tunnelFileA = resolve(stateDirA, "tunnels.json");
+      writeFileSync(tunnelFileA, JSON.stringify({
+        version: 1,
+        enabled: true,
+        listeners: [{
+          name: "local-service",
+          enabled: true,
+          listenHost: "127.0.0.1",
+          listenPort,
+          peer: b.serverId,
+          target: "example-service",
+          deadlineMs: 5_000,
+          connectTimeoutMs: 5_000,
+        }],
+      }), { mode: 0o600 });
+      chmodSync(tunnelFileA, 0o600);
+
+      await setRelayEnabled(a, true);
+      await setRelayEnabled(b, true);
+      await invokePlugin(a, "cross-daemon.set-peers", {
+        peers: [{ serverId: b.serverId, name: "peer-b", link: b.url }],
+        answeredServerIds: [b.serverId],
+      });
+
+      await waitFor(
+        async () => {
+          const res = await fetch(`http://127.0.0.1:${listenPort}/health`);
+          return `${res.status}:${await res.text()}`;
+        },
+        (val) => val.startsWith("200:"),
+        "isolated real-daemon HTTP tunnel listener",
+      );
+
+      // 1. >= 50 calls through the real Paseo relay with per-request headers.
+      const totalCalls = 60;
+      const latenciesMs: number[] = [];
+      for (let i = 0; i < totalCalls; i += 1) {
+        const t0 = performance.now();
+        const res = await fetch(`http://127.0.0.1:${listenPort}/echo`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer real-token-${i}`,
+            "Mcp-Session-Id": `real-sess-${i}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ seq: i }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("mcp-session-id")).toBe(`real-sess-${i}`);
+        const json = await res.json() as { ok: boolean; auth: string; session: string; body: string };
+        expect(json).toEqual({
+          ok: true,
+          auth: `Bearer real-token-${i}`,
+          session: `real-sess-${i}`,
+          body: JSON.stringify({ seq: i }),
+        });
+        latenciesMs.push(performance.now() - t0);
+      }
+      const sorted = [...latenciesMs].sort((x, y) => x - y);
+      const medianMs = sorted[Math.floor(sorted.length / 2)];
+      const p95Ms = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
+      console.log(`REAL_DAEMON_HTTP_TUNNEL_LATENCY calls=${totalCalls} medianMs=${medianMs.toFixed(2)} p95Ms=${p95Ms.toFixed(2)}`);
+      expect(latenciesMs.length).toBeGreaterThanOrEqual(50);
+
+      // 2. SSE streaming through the real relay.
+      const sseRes = await fetch(`http://127.0.0.1:${listenPort}/sse`, {
+        headers: { "Mcp-Session-Id": "real-sse-1" },
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      expect(sseRes.headers.get("mcp-session-id")).toBe("real-sse-1");
+      const sseBody = await sseRes.text();
+      expect(sseBody).toContain('{"step":1}');
+      expect(sseBody).toContain('{"step":2}');
+
+      // 3. Real relay outage & self-recovery: stop daemon B -> fast bounded error, restart B -> self-recovers without restarting A.
+      await paseo(["daemon", "stop", "--home", homeB], 15_000);
+      await new Promise<void>((resolveExit) => {
+        if (childB.exitCode !== null) { resolveExit(); return; }
+        childB.once("exit", () => resolveExit());
+        setTimeout(() => { childB.kill("SIGKILL"); resolveExit(); }, 5_000);
+      });
+
+      const downStart = performance.now();
+      const downRes = await fetch(`http://127.0.0.1:${listenPort}/health`);
+      const downElapsedMs = performance.now() - downStart;
+      expect([502, 504]).toContain(downRes.status);
+      expect(downElapsedMs).toBeLessThan(8_000);
+
+      await startDaemon(homeB, portB);
+      await waitFor(
+        async () => JSON.parse(await paseo(["plugin", "ls", "cross-daemon", "--home", homeB, "--json"], 15_000)) as Array<{ status?: string }>,
+        (plugins) => plugins[0]?.status === "running",
+        `restarted cross-daemon plugin in ${homeB}`,
+      );
+
+      await waitFor(
+        async () => {
+          const res = await fetch(`http://127.0.0.1:${listenPort}/health`);
+          return res.status;
+        },
+        (status) => status === 200,
+        "self-recovered HTTP tunnel after daemon B restart",
+      );
+      console.log(`REAL_DAEMON_HTTP_TUNNEL_RECOVERY downStatus=${downRes.status} downMs=${Math.round(downElapsedMs)} recoveredStatus=200`);
+    } finally {
+      for (const s of targetSockets) s.destroy();
+      targetServer.closeAllConnections?.();
+      await new Promise<void>((resolveClose) => targetServer.close(() => resolveClose()));
+    }
   }, 300_000);
 
   it.skipIf(!enabled)("runs carrier.hello self-test both directions on head and detects base 258d1b63 as pass-legacy", async () => {
